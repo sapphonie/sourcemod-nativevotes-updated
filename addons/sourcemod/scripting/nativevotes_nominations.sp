@@ -40,34 +40,42 @@
 #include <nativevotes>
 #define REQUIRE_PLUGIN
 
-#pragma semicolon 1
-#pragma newdecls required
-
-#define VERSION "1.8.0 beta 4"
+#define PLUGIN_PREFIX "[\x04Nominations\x01]"
 
 public Plugin myinfo =
 {
-	name = "NativeVotes Map Nominations",
+	name = "NativeVotes | Map Nominations",
 	author = "AlliedModders LLC and Powerlord",
 	description = "Provides Map Nominations",
-	version = VERSION,
-	url = "https://forums.alliedmods.net/showthread.php?t=208010"
+	version = "26w15a",
+	url = "https://github.com/Heapons/sourcemod-nativevotes-updated/"
 };
 
-ConVar g_Cvar_ExcludeOld;
-ConVar g_Cvar_ExcludeCurrent;
+enum
+{
+	excludeold,
+	excludecurrent,
+	maxmatches,
+	allow_workshop,
+
+	nextlevel_allowed,
+
+	MAX_CONVARS
+}
+
+ConVar g_ConVars[MAX_CONVARS];
 
 Menu g_MapMenu = null;
 ArrayList g_MapList = null;
 int g_mapFileSerial = -1;
 
-#define MAPSTATUS_ENABLED (1<<0)
-#define MAPSTATUS_DISABLED (1<<1)
-#define MAPSTATUS_EXCLUDE_CURRENT (1<<2)
-#define MAPSTATUS_EXCLUDE_PREVIOUS (1<<3)
-#define MAPSTATUS_EXCLUDE_NOMINATED (1<<4)
+#define MAPSTATUS_ENABLED  		   	(1<<0)
+#define MAPSTATUS_DISABLED 		   	(1<<1)
+#define MAPSTATUS_EXCLUDE_CURRENT  	(1<<2)
+#define MAPSTATUS_EXCLUDE_PREVIOUS 	(1<<3)
+#define MAPSTATUS_EXCLUDE_NOMINATED	(1<<4)
 
-StringMap g_mapTrie = null;
+StringMap g_MapTrie = null;
 
 // NativeVotes
 bool g_NativeVotes;
@@ -81,19 +89,21 @@ public void OnPluginStart()
 	LoadTranslations("common.phrases");
 	LoadTranslations("nominations.phrases");
 	
-	int arraySize = ByteCountToCells(PLATFORM_MAX_PATH);
-	g_MapList = new ArrayList(arraySize);
-	
-	CreateConVar("nativevotes_nominations_version", VERSION, "NativeVotes Nominations version", FCVAR_DONTRECORD|FCVAR_NOTIFY|FCVAR_SPONLY);
+	g_MapList = new ArrayList(ByteCountToCells(PLATFORM_MAX_PATH));
 
-	g_Cvar_ExcludeOld = CreateConVar("sm_nominate_excludeold", "1", "Specifies if the current map should be excluded from the Nominations list", 0, true, 0.00, true, 1.0);
-	g_Cvar_ExcludeCurrent = CreateConVar("sm_nominate_excludecurrent", "1", "Specifies if the MapChooser excluded maps should also be excluded from Nominations", 0, true, 0.00, true, 1.0);
-	
+	g_ConVars[excludeold] 	  	 = CreateConVar("sm_nominate_excludeold", "1", "Specifies if the current map should be excluded from the Nominations list", _, true, 0.0, true, 1.0);
+	g_ConVars[excludecurrent] 	 = CreateConVar("sm_nominate_excludecurrent", "1", "Specifies if the MapChooser excluded maps should also be excluded from Nominations", _, true, 0.0, true, 1.0);
+	g_ConVars[maxmatches] 	  	 = CreateConVar("sm_nominate_maxfound", "0", "Maximum number of nomination matches to add to the menu. 0 = infinite.", _, true, 0.0);
+	//g_ConVars[allow_workshop]  = CreateConVar("sm_nominate_allow_workshop", "0", "Specifies if unlisted workshop maps can be nominated", _, true, 0.0, true, 1.0);
+
+	g_ConVars[nextlevel_allowed] = FindConVar("sv_vote_issue_nextlevel_allowed");
+
 	RegConsoleCmd("sm_nominate", Command_Nominate);
 	
 	RegAdminCmd("sm_nominate_addmap", Command_Addmap, ADMFLAG_CHANGEMAP, "sm_nominate_addmap <mapname> - Forces a map to be on the next mapvote.");
-	
-	g_mapTrie = new StringMap();
+	RegAdminCmd("sm_reload_nominations", Command_ReloadNominations, ADMFLAG_RCON, "Reload the nomination map cycle in-place");
+
+	g_MapTrie = new StringMap();
 }
 
 public void OnPluginEnd()
@@ -120,8 +130,8 @@ public void OnAllPluginsLoaded()
 	}
 	
 	g_NativeVotes = LibraryExists(LIBRARY) && 
-		GetFeatureStatus(FeatureType_Native, "NativeVotes_AreVoteCommandsSupported") == FeatureStatus_Available && 
-		NativeVotes_AreVoteCommandsSupported();
+					GetFeatureStatus(FeatureType_Native, "NativeVotes_AreVoteCommandsSupported") == FeatureStatus_Available &&
+					NativeVotes_AreVoteCommandsSupported();
 		
 	if (g_NativeVotes)
 		RegisterVoteHandler();
@@ -129,7 +139,7 @@ public void OnAllPluginsLoaded()
 
 public void OnLibraryAdded(const char[] name)
 {
-	if (StrEqual(name, LIBRARY, false) && 
+	if (StrEqual(name, "nativevotes", false) && 
 		GetFeatureStatus(FeatureType_Native, "NativeVotes_AreVoteCommandsSupported") == FeatureStatus_Available && 
 		NativeVotes_AreVoteCommandsSupported())
 	{
@@ -140,7 +150,7 @@ public void OnLibraryAdded(const char[] name)
 
 public void OnLibraryRemoved(const char[] name)
 {
-	if (StrEqual(name, LIBRARY, false))
+	if (StrEqual(name, "nativevotes", false))
 	{
 		g_NativeVotes = false;
 		RemoveVoteHandler();
@@ -149,11 +159,7 @@ public void OnLibraryRemoved(const char[] name)
 
 public void OnConfigsExecuted()
 {
-	if (ReadMapList(g_MapList,
-					g_mapFileSerial,
-					"nominations",
-					MAPLIST_FLAG_CLEARARRAY|MAPLIST_FLAG_MAPSFOLDER)
-		== null)
+	if (ReadMapList(g_MapList, g_mapFileSerial, "nominations", MAPLIST_FLAG_CLEARARRAY|MAPLIST_FLAG_MAPSFOLDER) == null)
 	{
 		if (g_mapFileSerial == -1)
 		{
@@ -161,7 +167,7 @@ public void OnConfigsExecuted()
 		}
 	}
 	
-	delete g_MapMenu;
+	BuildMapMenu();	
 }
 
 public void OnNominationRemoved(const char[] map, int owner)
@@ -172,7 +178,7 @@ public void OnNominationRemoved(const char[] map, int owner)
 	FindMap(map, resolvedMap, sizeof(resolvedMap));
 	
 	/* Is the map in our list? */
-	if (!g_mapTrie.GetValue(resolvedMap, status))
+	if (!g_MapTrie.GetValue(resolvedMap, status))
 	{
 		return;	
 	}
@@ -183,35 +189,35 @@ public void OnNominationRemoved(const char[] map, int owner)
 		return;
 	}
 	
-	g_mapTrie.SetValue(resolvedMap, MAPSTATUS_ENABLED);
+	g_MapTrie.SetValue(resolvedMap, MAPSTATUS_ENABLED);
 }
 
 public Action Command_Addmap(int client, int args)
 {
 	if (args < 1)
 	{
-		ReplyToCommand(client, "[SM] Usage: sm_nominate_addmap <mapname>");
+		CReplyToCommand(client, PLUGIN_PREFIX ... " Usage: sm_nominate_addmap <mapname>");
 		return Plugin_Handled;
 	}
 	
-	char mapname[PLATFORM_MAX_PATH];
-	char resolvedMap[PLATFORM_MAX_PATH];
+	char mapname[PLATFORM_MAX_PATH], resolvedMap[PLATFORM_MAX_PATH];
 	GetCmdArg(1, mapname, sizeof(mapname));
 
 	if (FindMap(mapname, resolvedMap, sizeof(resolvedMap)) == FindMap_NotFound)
 	{
 		// We couldn't resolve the map entry to a filename, so...
-		ReplyToCommand(client, "%t", "Map was not found", mapname);
+		CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Map was not found", mapname);
 		return Plugin_Handled;		
 	}
 	
 	char displayName[PLATFORM_MAX_PATH];
 	GetMapDisplayName(resolvedMap, displayName, sizeof(displayName));
+	Format(displayName, sizeof(displayName), "\x05%s\x01", displayName);
 	
 	int status;
-	if (!g_mapTrie.GetValue(resolvedMap, status))
+	if (!g_MapTrie.GetValue(resolvedMap, status))
 	{
-		ReplyToCommand(client, "%t", "Map was not found", displayName);
+		CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Map Not In Pool", displayName);
 		return Plugin_Handled;		
 	}
 	
@@ -220,24 +226,28 @@ public Action Command_Addmap(int client, int args)
 	if (result > Nominate_Replaced)
 	{
 		/* We assume already in vote is the casue because the maplist does a Map Validity check and we forced, so it can't be full */
-		ReplyToCommand(client, "%t", "Map Already In Vote", displayName);
+		CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Map Already In Vote", displayName);
 		
 		return Plugin_Handled;	
 	}
+		
+	g_MapTrie.SetValue(resolvedMap, MAPSTATUS_DISABLED|MAPSTATUS_EXCLUDE_NOMINATED);
 	
-	
-	g_mapTrie.SetValue(resolvedMap, MAPSTATUS_DISABLED|MAPSTATUS_EXCLUDE_NOMINATED);
-
-	
-	ReplyToCommand(client, "%t", "Map Inserted", displayName);
+	CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Map Inserted", displayName);
 	LogAction(client, -1, "\"%L\" inserted map \"%s\".", client, mapname);
 
 	return Plugin_Handled;		
 }
 
+Action Command_ReloadNominations(int client, int args)
+{
+    OnConfigsExecuted();
+    return Plugin_Handled;
+}
+
 public void OnClientSayCommand_Post(int client, const char[] command, const char[] sArgs)
 {
-	if (!client)
+	if (!client || IsChatTrigger())
 	{
 		return;
 	}
@@ -246,7 +256,7 @@ public void OnClientSayCommand_Post(int client, const char[] command, const char
 	{
 		ReplySource old = SetCmdReplySource(SM_REPLY_TO_CHAT);
 		
-		AttemptNominate(client);
+		Command_Nominate(client, 0);
 		
 		SetCmdReplySource(old);
 	}
@@ -259,48 +269,127 @@ public Action Command_Nominate(int client, int args)
 		return Plugin_Handled;
 	}
 	
+	ReplySource source = GetCmdReplySource();
+	
 	if (args == 0)
 	{
-		AttemptNominate(client);
-		return Plugin_Handled;
+	    OpenNominationMenu(client);
+	    return Plugin_Handled;
 	}
-	
+
 	char mapname[PLATFORM_MAX_PATH];
 	GetCmdArg(1, mapname, sizeof(mapname));
-	
-	return Internal_CommandNominate(client, mapname, false);
+
+	ArrayList results = new ArrayList();
+	int matches = FindMatchingMaps(g_MapList, results, mapname);
+
+	char mapResult[PLATFORM_MAX_PATH];
+
+	if (matches <= 0)
+	{
+		CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Map was not found", mapname);
+	}
+	// One result
+	else if (matches == 1)
+	{
+		// Get the result and nominate it
+		g_MapList.GetString(results.Get(0), mapResult, sizeof(mapResult));
+		AttemptNominate(client, mapResult, sizeof(mapResult), false);
+	}
+	else if (matches > 1)
+	{
+		if (source == SM_REPLY_TO_CONSOLE)
+		{
+			// if source is console, attempt instead of displaying menu.
+			AttemptNominate(client, mapname, sizeof(mapname), false);
+			delete results;
+			return Plugin_Handled;
+		}
+
+		// Display results to the client and end
+		Menu menu = new Menu(MenuHandler_MapSelect, MENU_ACTIONS_DEFAULT|MenuAction_DrawItem|MenuAction_DisplayItem);
+		menu.SetTitle("Select map");
+		
+		for (int i = 0; i < results.Length; i++)
+		{
+			g_MapList.GetString(results.Get(i), mapResult, sizeof(mapResult));
+
+			char displayName[PLATFORM_MAX_PATH];
+			GetMapDisplayName(mapResult, displayName, sizeof(displayName));
+
+			menu.AddItem(mapResult, displayName);
+		}
+
+		menu.Display(client, 30);
+	}
+
+	delete results;
+
+	return Plugin_Handled;
 }
 
-Action Internal_CommandNominate(int client, const char[] mapname, bool isVoteMenu)
+int FindMatchingMaps(ArrayList mapList, ArrayList results, const char[] input)
 {
-	char resolvedMap[PLATFORM_MAX_PATH];
-	
-	if (FindMap(mapname, resolvedMap, sizeof(resolvedMap)) == FindMap_NotFound)
+	int map_count = mapList.Length;
+
+	if (!map_count)
+	{
+		return -1;
+	}
+
+	int matches = 0;
+	char map[PLATFORM_MAX_PATH];
+
+	int maxMatchesLimit = g_ConVars[maxmatches].IntValue;
+
+	for (int i = 0; i < map_count; i++)
+	{
+		mapList.GetString(i, map, sizeof(map));
+		if (StrContains(map, input) != -1)
+		{
+			results.Push(i);
+			matches++;
+
+			if (maxMatchesLimit > 0 && matches >= maxMatchesLimit)
+			{
+				break;
+			}
+		}
+	}
+
+	return matches;
+}
+
+void AttemptNominate(int client, const char[] map, int size, bool isVoteMenu)
+{
+	char mapname[PLATFORM_MAX_PATH];
+	if (FindMap(map, mapname, size) == FindMap_NotFound)
 	{
 		// We couldn't resolve the map entry to a filename, so...
-		ReplyToCommand(client, "%t", "Map was not found", mapname);
+		CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Map was not found", mapname);
 		
 		if (isVoteMenu && g_NativeVotes)
 		{
 			NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFail_MapNotFound);
 		}
-		return Plugin_Handled;		
+		return;		
 	}
 	
 	char displayName[PLATFORM_MAX_PATH];
-	GetMapDisplayName(resolvedMap, displayName, sizeof(displayName));
+	GetMapDisplayName(mapname, displayName, sizeof(displayName));
+	Format(displayName, sizeof(displayName), "\x05%s\x01", displayName);
 	
 	int status;
-	if (!g_mapTrie.GetValue(resolvedMap, status))
-	{
-		ReplyToCommand(client, "%t", "Map was not found", displayName);
-		if (isVoteMenu && g_NativeVotes)
+	if (!g_MapTrie.GetValue(mapname, status))
 		{
-			NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFail_MapNotValid);
-		}
-		return Plugin_Handled;		
+			CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Map Not In Pool", displayName);
+			if (isVoteMenu && g_NativeVotes)
+			{
+				NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFail_MapNotValid);
+			}
+			return;        
 	}
-	
+
 	if ((status & MAPSTATUS_DISABLED) == MAPSTATUS_DISABLED)
 	{
 		if ((status & MAPSTATUS_EXCLUDE_CURRENT) == MAPSTATUS_EXCLUDE_CURRENT)
@@ -309,7 +398,7 @@ Action Internal_CommandNominate(int client, const char[] mapname, bool isVoteMen
 			{
 				NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFail_MapNotValid);
 			}
-			ReplyToCommand(client, "[SM] %t", "Can't Nominate Current Map");
+			CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Can't Nominate Current Map");
 		}
 		
 		if ((status & MAPSTATUS_EXCLUDE_PREVIOUS) == MAPSTATUS_EXCLUDE_PREVIOUS)
@@ -318,7 +407,7 @@ Action Internal_CommandNominate(int client, const char[] mapname, bool isVoteMen
 			{
 				NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFail_MapNotValid);
 			}
-			ReplyToCommand(client, "[SM] %t", "Map in Exclude List");
+			CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Map in Exclude List");
 		}
 		
 		if ((status & MAPSTATUS_EXCLUDE_NOMINATED) == MAPSTATUS_EXCLUDE_NOMINATED)
@@ -327,14 +416,14 @@ Action Internal_CommandNominate(int client, const char[] mapname, bool isVoteMen
 			{
 				NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFail_MapNotValid);
 			}
-			ReplyToCommand(client, "[SM] %t", "Map Already Nominated");
+			CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Map Already Nominated");
 		}
 		
-		return Plugin_Handled;
+		return;
 	}
 	
-	NominateResult result = NominateMap(resolvedMap, false, client);
-	
+	NominateResult result = NominateMap(mapname, false, client);
+
 	if (result > Nominate_Replaced)
 	{
 		if (result == Nominate_AlreadyInVote)
@@ -343,7 +432,7 @@ Action Internal_CommandNominate(int client, const char[] mapname, bool isVoteMen
 			{
 				NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFail_MapNotValid);
 			}
-			ReplyToCommand(client, "%t", "Map Already In Vote", displayName);
+			CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Map Already In Vote", displayName);
 		}
 		else
 		{
@@ -351,53 +440,56 @@ Action Internal_CommandNominate(int client, const char[] mapname, bool isVoteMen
 			{
 				NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFail_MapNotValid);
 			}
-			ReplyToCommand(client, "[SM] %t", "Map Already Nominated");
+			CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Max Nominations");
 		}
 		
-		return Plugin_Handled;	
+		return;	
 	}
-	
-	/* Map was nominated! - Disable the menu item and update the trie */
-	
-	g_mapTrie.SetValue(resolvedMap, MAPSTATUS_DISABLED|MAPSTATUS_EXCLUDE_NOMINATED);
-	
-	char name[MAX_NAME_LENGTH];
-	GetClientName(client, name, sizeof(name));
-	PrintToChatAll("[SM] %t", "Map Nominated", name, displayName);
-	
-	return Plugin_Handled;
-}
 
-void AttemptNominate(int client)
-{
-	if (g_MapMenu == null)
+	/* Map was nominated! - Disable the menu item and update the trie */
+	g_MapTrie.SetValue(mapname, MAPSTATUS_DISABLED|MAPSTATUS_EXCLUDE_NOMINATED);
+		
+	char name[MAX_NAME_LENGTH];	
+	GetPlayerName(client, name, sizeof(name));
+
+	if (result == Nominate_Added)
 	{
-		BuildMapMenu();
+		CPrintToChatAllEx(client, PLUGIN_PREFIX ... " %t", "Map Nominated", name, displayName);
 	}
-	g_MapMenu.SetTitle("%T", "Nominate Title", client);
-	g_MapMenu.Display(client, MENU_TIME_FOREVER);
+	else
+	{
+		CReplyToCommandEx(client, client, PLUGIN_PREFIX ... " %t", "Map Nominated", name, displayName);
+	}
 	
 	return;
 }
 
+void OpenNominationMenu(int client)
+{
+	g_MapMenu.SetTitle("%t", "Nominate Title", client);
+	g_MapMenu.Display(client, MENU_TIME_FOREVER);
+}
+
 void BuildMapMenu()
 {
-	g_mapTrie.Clear();
+	delete g_MapMenu;
+
+	g_MapTrie.Clear();
 	
-	g_MapMenu = new Menu(Handler_MapSelectMenu, MENU_ACTIONS_DEFAULT|MenuAction_DrawItem|MenuAction_DisplayItem);
+	g_MapMenu = new Menu(MenuHandler_MapSelect, MENU_ACTIONS_DEFAULT|MenuAction_DrawItem|MenuAction_DisplayItem);
 
 	char map[PLATFORM_MAX_PATH];
 	
 	ArrayList excludeMaps;
 	char currentMap[PLATFORM_MAX_PATH];
 	
-	if (g_Cvar_ExcludeOld.BoolValue)
+	if (g_ConVars[excludeold].BoolValue)
 	{	
 		excludeMaps = new ArrayList(ByteCountToCells(PLATFORM_MAX_PATH));
 		GetExcludeMapList(excludeMaps);
 	}
 	
-	if (g_Cvar_ExcludeCurrent.BoolValue)
+	if (g_ConVars[excludecurrent].BoolValue)
 	{
 		GetCurrentMap(currentMap, sizeof(currentMap));
 	}
@@ -413,7 +505,7 @@ void BuildMapMenu()
 		char displayName[PLATFORM_MAX_PATH];
 		GetMapDisplayName(map, displayName, sizeof(displayName));
 
-		if (g_Cvar_ExcludeCurrent.BoolValue)
+		if (g_ConVars[excludecurrent].BoolValue)
 		{
 			if (StrEqual(map, currentMap))
 			{
@@ -422,7 +514,7 @@ void BuildMapMenu()
 		}
 		
 		/* Dont bother with this check if the current map check passed */
-		if (g_Cvar_ExcludeOld.BoolValue && status == MAPSTATUS_ENABLED)
+		if (g_ConVars[excludeold].BoolValue && status == MAPSTATUS_ENABLED)
 		{
 			if (excludeMaps.FindString(map) != -1)
 			{
@@ -431,7 +523,7 @@ void BuildMapMenu()
 		}
 		
 		g_MapMenu.AddItem(map, displayName);
-		g_mapTrie.SetValue(map, status);
+		g_MapTrie.SetValue(map, status);
 	}
 
 	g_MapMenu.ExitButton = true;
@@ -439,50 +531,24 @@ void BuildMapMenu()
 	delete excludeMaps;
 }
 
-public int Handler_MapSelectMenu(Menu menu, MenuAction action, int param1, int param2)
+public int MenuHandler_MapSelect(Menu menu, MenuAction action, int param1, int param2)
 {
 	switch (action)
 	{
 		case MenuAction_Select:
 		{
-			char map[PLATFORM_MAX_PATH], name[MAX_NAME_LENGTH], displayName[PLATFORM_MAX_PATH];
-			menu.GetItem(param2, map, sizeof(map), _, displayName, sizeof(displayName));
-			
-			GetClientName(param1, name, sizeof(name));
-	
-			NominateResult result = NominateMap(map, false, param1);
-			
-			/* Don't need to check for InvalidMap because the menu did that already */
-			if (result == Nominate_AlreadyInVote)
-			{
-				PrintToChat(param1, "[SM] %t", "Map Already Nominated");
-				return 0;
-			}
-			else if (result == Nominate_VoteFull)
-			{
-				PrintToChat(param1, "[SM] %t", "Max Nominations");
-				return 0;
-			}
-			
-			g_mapTrie.SetValue(map, MAPSTATUS_DISABLED|MAPSTATUS_EXCLUDE_NOMINATED);
-
-			if (result == Nominate_Replaced)
-			{
-				PrintToChatAll("[SM] %t", "Map Nomination Changed", name, displayName);
-				return 0;	
-			}
-			
-			PrintToChatAll("[SM] %t", "Map Nominated", name, displayName);
+			char mapname[PLATFORM_MAX_PATH];
+			// Get the map name and attempt to nominate it
+			menu.GetItem(param2, mapname, sizeof(mapname));
+			AttemptNominate(param1, mapname, sizeof(mapname), false);
 		}
-		
 		case MenuAction_DrawItem:
 		{
 			char map[PLATFORM_MAX_PATH];
 			menu.GetItem(param2, map, sizeof(map));
 			
 			int status;
-			
-			if (!g_mapTrie.GetValue(map, status))
+			if (!g_MapTrie.GetValue(map, status))
 			{
 				LogError("Menu selection of item not in trie. Major logic problem somewhere.");
 				return ITEMDRAW_DEFAULT;
@@ -494,49 +560,54 @@ public int Handler_MapSelectMenu(Menu menu, MenuAction action, int param1, int p
 			}
 			
 			return ITEMDRAW_DEFAULT;
-						
 		}
-		
 		case MenuAction_DisplayItem:
 		{
-			char map[PLATFORM_MAX_PATH], displayName[PLATFORM_MAX_PATH];
-			menu.GetItem(param2, map, sizeof(map), _, displayName, sizeof(displayName));
+			char mapname[PLATFORM_MAX_PATH];
+			menu.GetItem(param2, mapname, sizeof(mapname));
 			
 			int status;
 			
-			if (!g_mapTrie.GetValue(map, status))
+			if (!g_MapTrie.GetValue(mapname, status))
 			{
 				LogError("Menu selection of item not in trie. Major logic problem somewhere.");
 				return 0;
 			}
 			
-			char display[PLATFORM_MAX_PATH + 64];
-			
 			if ((status & MAPSTATUS_DISABLED) == MAPSTATUS_DISABLED)
 			{
+				char displayName[PLATFORM_MAX_PATH];
+				GetMapDisplayName(mapname, displayName, sizeof(displayName));
+
 				if ((status & MAPSTATUS_EXCLUDE_CURRENT) == MAPSTATUS_EXCLUDE_CURRENT)
 				{
-					Format(display, sizeof(display), "%s (%T)", displayName, "Current Map", param1);
-					return RedrawMenuItem(display);
+					Format(mapname, sizeof(mapname), "%s (%T)", displayName, "Current Map", param1);
+					return RedrawMenuItem(mapname);
 				}
 				
 				if ((status & MAPSTATUS_EXCLUDE_PREVIOUS) == MAPSTATUS_EXCLUDE_PREVIOUS)
 				{
-					Format(display, sizeof(display), "%s (%T)", displayName, "Recently Played", param1);
-					return RedrawMenuItem(display);
+					Format(mapname, sizeof(mapname), "%s (%T)", displayName, "Recently Played", param1);
+					return RedrawMenuItem(mapname);
 				}
 				
 				if ((status & MAPSTATUS_EXCLUDE_NOMINATED) == MAPSTATUS_EXCLUDE_NOMINATED)
 				{
-					Format(display, sizeof(display), "%s (%T)", displayName, "Nominated", param1);
-					return RedrawMenuItem(display);
+					Format(mapname, sizeof(mapname), "%s (%T)", displayName, "Nominated", param1);
+					return RedrawMenuItem(mapname);
 				}
 			}
-			
-			return 0;
+		}
+		case MenuAction_End:
+		{
+			// This check allows the plugin to use the same callback
+			// for the main menu and the match menu.
+			if (menu != g_MapMenu)
+			{
+				delete menu;
+			}
 		}
 	}
-	
 	return 0;
 }
 
@@ -593,11 +664,11 @@ public Action Menu_Nominate(int client, NativeVotesOverride overrideType, const 
 	
 	ReplySource old = SetCmdReplySource(SM_REPLY_TO_CHAT);
 	
-	Action myReturn = Internal_CommandNominate(client, voteArgument, true);
+	AttemptNominate(client, voteArgument, PLATFORM_MAX_PATH, true);
 	
 	SetCmdReplySource(old);
 	
-	return myReturn;
+	return Plugin_Handled;
 }
 
 public Action NativeVotes_OverrideMaps(StringMap mapList)
@@ -607,7 +678,7 @@ public Action NativeVotes_OverrideMaps(StringMap mapList)
 		BuildMapMenu();
 	}
 	
-	if (g_mapTrie.Size == 0)
+	if (g_MapTrie.Size == 0)
 	{
 		LogMessage("No maps loaded.");
 		return Plugin_Continue;
@@ -616,7 +687,7 @@ public Action NativeVotes_OverrideMaps(StringMap mapList)
 	// We don't care about the current list, replace it with our own
 	mapList.Clear();
 	
-	StringMapSnapshot snapshot = g_mapTrie.Snapshot();
+	StringMapSnapshot snapshot = g_MapTrie.Snapshot();
 	int length = snapshot.Length;
 	
 	for (int i = 0; i < length; i++)
@@ -627,24 +698,34 @@ public Action NativeVotes_OverrideMaps(StringMap mapList)
 		
 		int flags;
 		
-		if (!g_mapTrie.GetValue(map, flags) || flags & MAPSTATUS_DISABLED == MAPSTATUS_DISABLED)
+		if (!g_MapTrie.GetValue(map, flags) || flags & MAPSTATUS_DISABLED == MAPSTATUS_DISABLED)
 		{
 			continue;
 		}
 		
 		char displayName[PLATFORM_MAX_PATH];
 		GetMapDisplayName(map, displayName, sizeof(displayName));
-		
+
 		// Display name first
 		mapList.SetString(displayName, map);
 	}
 	
 	delete snapshot;
-	
-	if (mapList.Size > 0)
+
+	return mapList.Size > 0 ? Plugin_Changed : Plugin_Continue;
+}
+
+void GetPlayerName(int client, char[] name, int maxlen)
+{
+	int r, g, b, a, color;
+	GetEntityRenderColor(client, r, g, b, a);
+	color = (r << 16) | (g << 8) | b;
+	if (color != 0xFFFFFF)
 	{
-		return Plugin_Changed;
+		Format(name, maxlen, "{#%06X}%N\x01", color, client);
 	}
-	
-	return Plugin_Continue;
+	else
+	{
+		Format(name, maxlen, "{teamcolor}%N\x01", client);
+	}
 }

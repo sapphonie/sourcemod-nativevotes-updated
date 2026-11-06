@@ -47,32 +47,35 @@
 #include <tf2>
 #define REQUIRE_EXTENSIONS
 
-#pragma semicolon 1
-#pragma newdecls required
-
-#define VERSION "1.8.0 beta 1"
+#define PLUGIN_PREFIX "[\x04Rock The Vote\x01]"
 
 public Plugin myinfo =
 {
-	name = "NativeVotes Rock The Vote",
+	name = "NativeVotes | Rock The Vote",
 	author = "AlliedModders LLC and Powerlord",
 	description = "Provides RTV Map Voting",
-	version = VERSION,
-	url = "https://forums.alliedmods.net/showthread.php?t=208010"
+	version = "26w15a",
+	url = "https://github.com/Heapons/sourcemod-nativevotes-updated/"
 };
 
-ConVar g_Cvar_Needed;
-ConVar g_Cvar_MinPlayers;
-ConVar g_Cvar_InitialDelay;
-ConVar g_Cvar_Interval;
-ConVar g_Cvar_ChangeTime;
-ConVar g_Cvar_RTVPostVoteAction;
+enum
+{
+	needed,
+	minplayers,
+	initialdelay,
+	intervaltime,
+	changetime,
+	postvoteaction,
 
-bool g_CanRTV = false;		// True if RTV loaded maps and is active.
-bool g_RTVAllowed = false;	// True if RTV is available to players. Used to delay rtv votes.
-int g_Voters = 0;				// Total voters connected. Doesn't include fake clients.
-int g_Votes = 0;				// Total number of "say rtv" votes
-int g_VotesNeeded = 0;			// Necessary votes before map vote begins. (voters * percent_needed)
+	MAX_CONVARS
+}
+
+ConVar g_ConVars[MAX_CONVARS];
+
+bool g_RTVAllowed = false;					// True if RTV is available to players. Used to delay rtv votes.
+int g_Voters = 0;							// Total voters connected. Doesn't include fake clients.
+int g_Votes = 0;							// Total number of "say rtv" votes
+int g_VotesNeeded = 0;						// Necessary votes before map vote begins. (voters * percent_needed)
 bool g_Voted[MAXPLAYERS+1] = {false, ...};
 
 bool g_InChange = false;
@@ -83,24 +86,35 @@ bool g_RegisteredMenusChangeLevel = false;
 int g_RTVTime = 0;
 bool g_Warmup = false;
 
-#define LIBRARY "nativevotes"
-
-
 public void OnPluginStart()
 {
 	LoadTranslations("common.phrases");
 	LoadTranslations("rockthevote.phrases");
 	
-	g_Cvar_Needed = CreateConVar("sm_rtv_needed", "0.60", "Percentage of players needed to rockthevote (Def 60%)", 0, true, 0.05, true, 1.0);
-	g_Cvar_MinPlayers = CreateConVar("sm_rtv_minplayers", "0", "Number of players required before RTV will be enabled.", 0, true, 0.0, true, float(MAXPLAYERS));
-	g_Cvar_InitialDelay = CreateConVar("sm_rtv_initialdelay", "30.0", "Time (in seconds) before first RTV can be held", 0, true, 0.00);
-	g_Cvar_Interval = CreateConVar("sm_rtv_interval", "240.0", "Time (in seconds) after a failed RTV before another can be held", 0, true, 0.00);
-	g_Cvar_ChangeTime = CreateConVar("sm_rtv_changetime", "0", "When to change the map after a succesful RTV: 0 - Instant, 1 - RoundEnd, 2 - MapEnd", _, true, 0.0, true, 2.0);
-	g_Cvar_RTVPostVoteAction = CreateConVar("sm_rtv_postvoteaction", "0", "What to do with RTV's after a mapvote has completed. 0 - Allow, success = instant change, 1 - Deny", _, true, 0.0, true, 1.0);
+	g_ConVars[needed] 		  = CreateConVar("sm_rtv_needed", "0.60", "Percentage of players needed to rockthevote (Def 60%)", 0, true, 0.05, true, 1.0);
+	g_ConVars[minplayers]     = CreateConVar("sm_rtv_minplayers", "0", "Number of players required before RTV will be enabled.", 0, true, 0.0, true, float(MAXPLAYERS));
+	g_ConVars[initialdelay]   = CreateConVar("sm_rtv_initialdelay", "30.0", "Time (in seconds) before first RTV can be held", 0, true, 0.00);
+	g_ConVars[intervaltime] 	  = CreateConVar("sm_rtv_interval", "240.0", "Time (in seconds) after a failed RTV before another can be held", 0, true, 0.00);
+	g_ConVars[changetime] 	  = CreateConVar("sm_rtv_changetime", "0", "When to change the map after a succesful RTV: 0 - Instant, 1 - RoundEnd, 2 - MapEnd", _, true, 0.0, true, 2.0);
+	g_ConVars[postvoteaction] = CreateConVar("sm_rtv_postvoteaction", "0", "What to do with RTV's after a mapvote has completed. 0 - Allow, success = instant change, 1 - Deny", _, true, 0.0, true, 1.0);
 	
 	RegConsoleCmd("sm_rtv", Command_RTV);
+	RegConsoleCmd("sm_rockthevote", Command_RTV);
+	RegAdminCmd("sm_forcertv", Command_ForceRTV, ADMFLAG_VOTE|ADMFLAG_CHANGEMAP);
+	RegAdminCmd("sm_resetrtv", Command_ResetRTV, ADMFLAG_VOTE|ADMFLAG_CHANGEMAP);
 	
 	AutoExecConfig(true, "rtv");
+
+	OnMapEnd();
+
+	/* Handle late load */
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (IsClientConnected(i))
+		{
+			OnClientConnected(i);	
+		}	
+	}
 }
 
 public void OnPluginEnd()
@@ -126,7 +140,7 @@ public void OnAllPluginsLoaded()
 		}
 	}
 	
-	g_NativeVotes = LibraryExists(LIBRARY) && 
+	g_NativeVotes = LibraryExists("nativevotes") && 
 		GetFeatureStatus(FeatureType_Native, "NativeVotes_AreVoteCommandsSupported") == FeatureStatus_Available && 
 		NativeVotes_AreVoteCommandsSupported();
 		
@@ -136,7 +150,7 @@ public void OnAllPluginsLoaded()
 
 public void OnLibraryAdded(const char[] name)
 {
-	if (StrEqual(name, LIBRARY, false) && 
+	if (StrEqual(name, "nativevotes", false) && 
 		GetFeatureStatus(FeatureType_Native, "NativeVotes_AreVoteCommandsSupported") == FeatureStatus_Available && 
 		NativeVotes_AreVoteCommandsSupported())
 	{
@@ -147,7 +161,7 @@ public void OnLibraryAdded(const char[] name)
 
 public void OnLibraryRemoved(const char[] name)
 {
-	if (StrEqual(name, LIBRARY, false))
+	if (StrEqual(name, "nativevotes", false))
 	{
 		g_NativeVotes = false;
 		RemoveVoteHandler();
@@ -164,68 +178,46 @@ public void TF2_OnWaitingForPlayersEnd()
 	g_Warmup = false;
 }
 
-public void OnMapStart()
+public void OnMapEnd()
 {
+	g_RTVAllowed = false;
 	g_Voters = 0;
 	g_Votes = 0;
 	g_VotesNeeded = 0;
 	g_InChange = false;
-	
-	/* Handle late load */
-	for (int i=1; i<=MaxClients; i++)
-	{
-		if (IsClientConnected(i))
-		{
-			OnClientConnected(i);	
-		}	
-	}
-}
-
-public void OnMapEnd()
-{
-	g_Warmup = false;
-	g_CanRTV = false;	
-	g_RTVAllowed = false;
 }
 
 public void OnConfigsExecuted()
 {	
-	g_CanRTV = true;
-	g_RTVAllowed = false;
-	g_RTVTime = GetTime() + g_Cvar_Interval.IntValue;
-	CreateTimer(g_Cvar_InitialDelay.FloatValue, Timer_DelayRTV, _, TIMER_FLAG_NO_MAPCHANGE);
+	if (g_ConVars[initialdelay].FloatValue <= 0.0)
+	{
+		g_RTVAllowed = true;
+		return;
+	}
+	CreateTimer(g_ConVars[initialdelay].FloatValue, Timer_DelayRTV, _, TIMER_FLAG_NO_MAPCHANGE);
 }
 
 public void OnClientConnected(int client)
 {
-	if(IsFakeClient(client))
-		return;
-	
-	g_Voted[client] = false;
-
-	g_Voters++;
-	g_VotesNeeded = RoundToFloor(float(g_Voters) * g_Cvar_Needed.FloatValue);
-	
-	return;
+	if (!IsFakeClient(client))
+	{
+		g_Voters++;
+		g_VotesNeeded = RoundToCeil(float(g_Voters) * g_ConVars[needed].FloatValue);
+	}
 }
 
 public void OnClientDisconnect(int client)
-{
-	if(IsFakeClient(client))
-		return;
-	
-	if(g_Voted[client])
+{	
+	if (g_Voted[client])
 	{
 		g_Votes--;
+		g_Voted[client] = false;
 	}
 	
-	g_Voters--;
-	
-	g_VotesNeeded = RoundToFloor(float(g_Voters) * g_Cvar_Needed.FloatValue);
-	
-	if (!g_CanRTV)
+	if (!IsFakeClient(client))
 	{
-		return;	
+		g_Voters--;
+		g_VotesNeeded = RoundToCeil(float(g_Voters) * g_ConVars[needed].FloatValue);
 	}
 	
 	if (g_Votes && 
@@ -233,7 +225,7 @@ public void OnClientDisconnect(int client)
 		g_Votes >= g_VotesNeeded && 
 		g_RTVAllowed ) 
 	{
-		if (g_Cvar_RTVPostVoteAction.IntValue == 1 && HasEndOfMapVoteFinished())
+		if (g_ConVars[postvoteaction].IntValue == 1 && HasEndOfMapVoteFinished())
 		{
 			return;
 		}
@@ -244,7 +236,7 @@ public void OnClientDisconnect(int client)
 
 public void OnClientSayCommand_Post(int client, const char[] command, const char[] sArgs)
 {
-	if (!g_CanRTV || !client)
+	if (!client || IsChatTrigger())
 	{
 		return;
 	}
@@ -253,7 +245,7 @@ public void OnClientSayCommand_Post(int client, const char[] command, const char
 	{
 		ReplySource old = SetCmdReplySource(SM_REPLY_TO_CHAT);
 		
-		AttemptRTV(client);
+		Command_RTV(client, 0);
 		
 		SetCmdReplySource(old);
 	}
@@ -261,7 +253,7 @@ public void OnClientSayCommand_Post(int client, const char[] command, const char
 
 public Action Command_RTV(int client, int args)
 {
-	if (!g_CanRTV || !client)
+	if (!client)
 	{
 		return Plugin_Handled;
 	}
@@ -271,11 +263,75 @@ public Action Command_RTV(int client, int args)
 	return Plugin_Handled;
 }
 
+public Action Command_ForceRTV(int client, int args)
+{
+	if (!g_RTVAllowed)
+	{
+		g_RTVAllowed = true;
+	}
+
+	StartRTV();
+	
+	return Plugin_Handled;
+}
+
+public Action Command_ResetRTV(int client, int args)
+{
+	ResetRTV();
+	
+	CPrintToChatAll(PLUGIN_PREFIX ... " %t", "Cancelled Vote");
+	
+	return Plugin_Handled;
+}
+
+void UndoRTV(int client)
+{
+	char yes[64], no[64];
+	Format(yes, sizeof(yes), "%T", "Yes", client);
+	Format(no, sizeof(no), "%T", "No", client);
+
+	char title[128];
+	Format(title, sizeof(title), "%T", "Cancel vote", client);
+
+	Menu menu = new Menu(MenuHandler_UndoRTV);
+	menu.SetTitle(title);
+	menu.AddItem("yes", yes);
+	menu.AddItem("no", no);
+	menu.ExitButton = false;
+	menu.Display(client, MENU_TIME_FOREVER);
+}
+
+void MenuHandler_UndoRTV(Menu menu, MenuAction action, int client, int param2)
+{
+	switch (action)
+	{
+		case MenuAction_Select:
+		{
+			if (param2 == 0) // Yes
+			{
+				if (g_Voted[client])
+				{
+					char name[MAX_NAME_LENGTH];
+					GetPlayerName(client, name, sizeof(name));
+
+					g_Voted[client] = false;
+					if (g_Votes > 0) g_Votes--;
+					CPrintToChatAllEx(client, PLUGIN_PREFIX ... " %s: %t", name, "Cancelled Vote");
+				}
+			}
+		}
+		case MenuAction_End:
+		{
+			delete menu;
+		}
+	}
+}
+
 void AttemptRTV(int client, bool isVoteMenu=false)
 {
-	if (!g_RTVAllowed  || (g_Cvar_RTVPostVoteAction.IntValue == 1 && HasEndOfMapVoteFinished()))
+	if (!g_RTVAllowed || (g_ConVars[postvoteaction].IntValue == 1 && HasEndOfMapVoteFinished()))
 	{
-		ReplyToCommand(client, "[SM] %t", "RTV Not Allowed");
+		CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "RTV Not Allowed");
 		if (isVoteMenu && g_NativeVotes)
 		{
 			if (g_Warmup)
@@ -297,16 +353,16 @@ void AttemptRTV(int client, bool isVoteMenu=false)
 		}
 		return;
 	}
-		
+	
 	if (!CanMapChooserStartVote())
 	{
-		ReplyToCommand(client, "[SM] %t", "RTV Started");
+		CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "RTV Started");
 		return;
 	}
 	
-	if (GetClientCount(true) < g_Cvar_MinPlayers.IntValue)
+	if (GetClientCount(true) < g_ConVars[minplayers].IntValue)
 	{
-		ReplyToCommand(client, "[SM] %t", "Minimal Players Not Met");
+		CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Minimal Players Not Met");
 		if (isVoteMenu && g_NativeVotes)
 		{
 			NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFail_Loading);
@@ -316,21 +372,18 @@ void AttemptRTV(int client, bool isVoteMenu=false)
 	
 	if (g_Voted[client])
 	{
-		ReplyToCommand(client, "[SM] %t", "Already Voted", g_Votes, g_VotesNeeded);
-		if (isVoteMenu && g_NativeVotes)
-		{
-			NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFail_AlreadyActive);
-		}
-		return;
-	}	
+		CReplyToCommand(client, PLUGIN_PREFIX ... " %t", "Already Voted", g_Votes, g_VotesNeeded);
+		UndoRTV(client);
+		return;			
+	}
 	
 	char name[MAX_NAME_LENGTH];
-	GetClientName(client, name, sizeof(name));
-	
+	GetPlayerName(client, name, sizeof(name));
+
 	g_Votes++;
 	g_Voted[client] = true;
 	
-	PrintToChatAll("[SM] %t", "RTV Requested", name, g_Votes, g_VotesNeeded);
+	CPrintToChatAllEx(client, PLUGIN_PREFIX ... " %t", "RTV Requested", name, g_Votes, g_VotesNeeded);
 	
 	if (g_Votes >= g_VotesNeeded)
 	{
@@ -341,6 +394,8 @@ void AttemptRTV(int client, bool isVoteMenu=false)
 public Action Timer_DelayRTV(Handle timer)
 {
 	g_RTVAllowed = true;
+
+	return Plugin_Continue;
 }
 
 void StartRTV()
@@ -357,8 +412,9 @@ void StartRTV()
 		if (GetNextMap(map, sizeof(map)))
 		{
 			GetMapDisplayName(map, map, sizeof(map));
+			Format(map, sizeof(map), "\x05%s\x01", map);
 			
-			PrintToChatAll("[SM] %t", "Changing Maps", map);
+			CPrintToChatAll(PLUGIN_PREFIX ... " %t", "Changing Maps", map);
 			CreateTimer(5.0, Timer_ChangeMap, _, TIMER_FLAG_NO_MAPCHANGE);
 			g_InChange = true;
 			
@@ -371,15 +427,13 @@ void StartRTV()
 	
 	if (CanMapChooserStartVote())
 	{
-		MapChange when = view_as<MapChange>(g_Cvar_ChangeTime.IntValue);
+		MapChange when = view_as<MapChange>(g_ConVars[changetime].IntValue);
 		InitiateMapChooserVote(when);
 		
 		ResetRTV();
 		
 		g_RTVAllowed = false;
-		g_RTVTime = GetTime() + g_Cvar_Interval.IntValue;
-
-		CreateTimer(g_Cvar_Interval.FloatValue, Timer_DelayRTV, _, TIMER_FLAG_NO_MAPCHANGE);
+		CreateTimer(g_ConVars[intervaltime].FloatValue, Timer_DelayRTV, _, TIMER_FLAG_NO_MAPCHANGE);
 	}
 }
 
@@ -387,7 +441,7 @@ void ResetRTV()
 {
 	g_Votes = 0;
 			
-	for (int i=1; i<=MAXPLAYERS; i++)
+	for (int i = 1; i <= MaxClients; i++)
 	{
 		g_Voted[i] = false;
 	}
@@ -432,9 +486,20 @@ void RemoveVoteHandler()
 		
 }
 
+public Action Timer_Menu_RTV(Handle timer, int client)
+{
+	ReplySource old = SetCmdReplySource(SM_REPLY_TO_CHAT);
+
+	AttemptRTV(client, true);
+
+	SetCmdReplySource(old);
+
+	return Plugin_Handled;
+}
+
 public Action Menu_RTV(int client, NativeVotesOverride overrideType, const char[] voteArgument)
 {
-	if (!client || NativeVotes_IsVoteInProgress())
+	if (client <= 0 || (g_NativeVotes && NativeVotes_IsVoteInProgress()) || (!g_NativeVotes && IsVoteInProgress()))
 	{
 		return Plugin_Handled;
 	}
@@ -444,12 +509,33 @@ public Action Menu_RTV(int client, NativeVotesOverride overrideType, const char[
 		NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFail_SpecifyMap);
 		return Plugin_Handled;
 	}
-	
+
+	if (CommandExists("sm_nominate"))
+	{
+		CreateTimer(0.1, Timer_Menu_RTV, client);
+		return Plugin_Handled;
+	}
+
 	ReplySource old = SetCmdReplySource(SM_REPLY_TO_CHAT);
-	
+
 	AttemptRTV(client, true);
 	
 	SetCmdReplySource(old);
 	
 	return Plugin_Handled;
+}
+
+void GetPlayerName(int client, char[] name, int maxlen)
+{
+	int r, g, b, a, color;
+	GetEntityRenderColor(client, r, g, b, a);
+	color = (r << 16) | (g << 8) | b;
+	if (color != 0xFFFFFF)
+	{
+		Format(name, maxlen, "{#%06X}%N\x01", color, client);
+	}
+	else
+	{
+		Format(name, maxlen, "{teamcolor}%N\x01", client);
+	}
 }

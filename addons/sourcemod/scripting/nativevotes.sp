@@ -36,19 +36,15 @@
 #include <sourcemod>
 #include <sdktools>
 
-#pragma semicolon 1
-#pragma newdecls required
-
-#include "include/nativevotes.inc"
-#include "include/implodeexplode.inc"
+#include <nativevotes>
+#include <implodeexplode>
 
 EngineVersion g_EngineVersion = Engine_Unknown;
+int g_AppID = 0;
 
 #include "nativevotes/data-keyvalues.sp"
 
-#define VERSION 							"1.1.1fix"
-
-#define LOGTAG "NV"
+#define LOGTAG "NativeVotes"
 
 #define MAX_VOTE_DETAILS_LENGTH				64	// From SourceSDK2013's shareddefs.h
 #define TRANSLATION_LENGTH					192
@@ -80,15 +76,24 @@ int g_NextVote = 0;
 
 //----------------------------------------------------------------------------
 // CVars
-ConVar g_Cvar_VoteHintbox;
-ConVar g_Cvar_VoteChat;
-ConVar g_Cvar_VoteConsole;
-ConVar g_Cvar_VoteClientConsole;
-ConVar g_Cvar_VoteDelay;
+enum
+{
+	progress_hintbox,
+	progress_chat,
+	progress_console,
+	progress_client_console,
+	progress_hintcaption,
+	progress_hintcaption_icon,
+	vote_delay,
+
+	MAX_CONVARS
+};
+
+ConVar g_ConVars[MAX_CONVARS];
 
 //----------------------------------------------------------------------------
 // Used to track current vote data
-//new Handle:g_hVoteTimer;
+Handle g_hVoteTimer;
 Handle g_hDisplayTimer;
 
 int g_Clients;
@@ -110,14 +115,11 @@ float g_fStartTime;
 int g_TimeLeft;
 int g_ClientVotes[MAXPLAYERS+1];
 bool g_bRevoting[MAXPLAYERS+1];
-char g_LeaderList[1024];
 
 ConVar sv_vote_holder_may_vote_no;
 
 // Map list stuffs
 
-#define STRINGTABLE_NAME					"ServerMapCycle"
-#define STRINGTABLE_ITEM					"ServerMapCycle"
 //#define MAP_STRING_CACHE_SIZE				PLATFORM_MAX_PATH * 256
 
 // Forward
@@ -147,8 +149,8 @@ public Plugin myinfo =
 	name = "NativeVotes",
 	author = "Powerlord",
 	description = "Voting API to use the game's native vote panels. Compatible with L4D, L4D2, TF2, and CS:GO.",
-	version = VERSION,
-	url = "https://forums.alliedmods.net/showthread.php?t=208008"
+	version = "26w15a",
+	url = "https://github.com/Heapons/sourcemod-nativevotes-updated/"
 }
 
 public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max)
@@ -157,9 +159,15 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 	if (!Game_IsGameSupported(engineName, sizeof(engineName)))
 	{
 		Format(error, err_max, "Unsupported game: %s", engineName);
-		//strcopy(error, err_max, "Unsupported game");
 		return APLRes_Failure;
 	}
+
+	KeyValues kv = new KeyValues("GameInfo");
+    if (kv.ImportFromFile("gameinfo.txt") && kv.JumpToKey("FileSystem"))
+    {
+		g_AppID = kv.GetNum("SteamAppId");
+    }
+	delete kv;
 	
 	CreateNative("NativeVotes_IsVoteTypeSupported", Native_IsVoteTypeSupported);
 	CreateNative("NativeVotes_Create", Native_Create);
@@ -208,7 +216,7 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 	CreateNative("NativeVotes_DisplayCallVoteFail", Native_DisplayCallVoteFail);
 	CreateNative("NativeVotes_RedrawVoteTitle", Native_RedrawVoteTitle);
 	CreateNative("NativeVotes_RedrawVoteItem", Native_RedrawVoteItem);
-	
+
 	// Transitional syntax support
 	CreateNative("NativeVote.NativeVote", Native_Create);
 	CreateNative("NativeVote.Close", Native_Close);
@@ -250,22 +258,26 @@ public void OnPluginStart()
 	LoadTranslations("core.phrases");
 	LoadTranslations("nativevotes.phrases.txt");
 	
-	CreateConVar("nativevotes_version", VERSION, "NativeVotes API version", FCVAR_DONTRECORD | FCVAR_NOTIFY);
+	g_ConVars[progress_hintbox]  	   = CreateConVar("nativevotes_progress_hintbox", "0", "Show current vote progress in a hint box", _, true, 0.0, true, 1.0);
+	g_ConVars[progress_chat] 		   = CreateConVar("nativevotes_progress_chat", "0", "Show current vote progress as chat messages", _, true, 0.0, true, 1.0);
+	g_ConVars[progress_console]  	   = CreateConVar("nativevotes_progress_console", "0", "Show current vote progress as console messages", _, true, 0.0, true, 1.0);
+	g_ConVars[progress_client_console] = CreateConVar("nativevotes_progress_client_console", "0", "Show current vote progress as console messages to clients", _, true, 0.0, true, 1.0);
+	g_ConVars[vote_delay] 		 	   = CreateConVar("nativevotes_vote_delay", "0", "Sets the recommended time in between public votes", _, true, 0.0);
+	g_ConVars[vote_delay].AddChangeHook(OnVoteDelayChange);
 
-	g_Cvar_VoteHintbox = CreateConVar("nativevotes_progress_hintbox", "0", "Show current vote progress in a hint box", FCVAR_NONE, true, 0.0, true, 1.0);
-	g_Cvar_VoteChat = CreateConVar("nativevotes_progress_chat", "0", "Show current vote progress as chat messages", FCVAR_NONE, true, 0.0, true, 1.0);
-	g_Cvar_VoteConsole = CreateConVar("nativevotes_progress_console", "0", "Show current vote progress as console messages", FCVAR_NONE, true, 0.0, true, 1.0);
-	g_Cvar_VoteClientConsole = CreateConVar("nativevotes_progress_client_console", "0", "Show current vote progress as console messages to clients", FCVAR_NONE, true, 0.0, true, 1.0);
-	g_Cvar_VoteDelay = CreateConVar("nativevotes_vote_delay", "30", "Sets the recommended time in between public votes", FCVAR_NONE, true, 0.0);
-	
+	Event instructor = CreateEvent("instructor_server_hint_create", true);
+	if (instructor != null)
+	{
+		g_ConVars[progress_hintcaption]      = CreateConVar("nativevotes_progress_hintcaption", "0", "Show current vote progress in a instructor hint caption", _, true, 0.0, true, 1.0);
+		g_ConVars[progress_hintcaption_icon] = CreateConVar("nativevotes_progress_hintcaption_icon", "icon_tip", "Set the icon to use in instructor hint captions during votes");
+		instructor.Cancel();
+	}
+
 	Game_InitializeCvars();
-	
-	HookConVarChange(g_Cvar_VoteDelay, OnVoteDelayChange);
 
 	AddCommandListener(Command_Vote, "vote"); // All games, command listeners aren't case sensitive
 	
 	sv_vote_holder_may_vote_no = FindConVar("sv_vote_holder_may_vote_no");
-	
 	// The new version of the CallVote system is TF2 only
 	if (Game_AreVoteCommandsSupported())
 	{
@@ -294,6 +306,7 @@ public void OnMapStart()
 		delete g_MapOverrides;
 		
 	g_OverridesSet = false;
+	g_NextVote = 0;
 }
 
 public Action Timer_RetryCallVote(Handle timer, any data)
@@ -311,11 +324,15 @@ public Action Timer_RetryCallVote(Handle timer, any data)
 
 public void ProcessMapList()
 {
-	int stringTableIndex = FindStringTable(STRINGTABLE_NAME);
-	int stringIndex = FindStringIndex(stringTableIndex, STRINGTABLE_ITEM);
+	char stringTable[64] = "ServerMapCycle";
+	if (FindSendPropInfo("CTFGameRulesProxy", "m_bPlayingMannVsMachine") > 0 && GameRules_GetProp("m_bPlayingMannVsMachine"))
+	{
+		Format(stringTable, sizeof(stringTable), "%sMvM", stringTable);
+	}
 
-	StringMap overrideList = new StringMap();
-	
+	int stringTableIndex = FindStringTable(stringTable);
+	int stringIndex = FindStringIndex(stringTableIndex, stringTable);
+
 	// Maplist resets every map
 	int length = GetStringTableDataLength(stringTableIndex, stringIndex);
 	char[] mapData = new char[length];
@@ -324,6 +341,7 @@ public void ProcessMapList()
 	// We'll get an extra blank entry if we don't do this
 	TrimString(mapData);
 	
+	StringMap overrideList = new StringMap();
 	ExplodeStringToStringMap(mapData, "\n", overrideList, PLATFORM_MAX_PATH, ImplodePart_Key);
 
 	Action mapResult = Plugin_Continue;
@@ -331,30 +349,29 @@ public void ProcessMapList()
 	Call_PushCell(overrideList);
 	Call_Finish(mapResult);
 
-	if (mapResult == Plugin_Changed && overrideList.Size > 0)
-	{
-#if defined LOG
-		LogMessage("Overriding map list with %d maps", overrideList.Size);
-#endif 
-		
-		g_MapOverrides = overrideList;
-		
-		int maxLength = GetStringMapImplodeSize(overrideList, 1, ImplodePart_Key);
-		
-		char[] newMapData = new char[maxLength];
-		int newLength = ImplodeStringMapToString(overrideList, "\n", newMapData, maxLength, ImplodePart_Key);
-		if (newLength < maxLength && newMapData[newLength] != '\n')
-		{
-			// do this to avoid a StrCat
-			newLength += strcopy(newMapData[newLength], maxLength, "\n") + 1;
-		}
-		
-		SetStringTableData(stringTableIndex, stringIndex, newMapData, newLength);
-	}
-	else
+	if (mapResult != Plugin_Changed || overrideList.Size <= 0)
 	{
 		delete overrideList;
+		return;
 	}
+
+#if defined LOG
+	LogMessage("Overriding map list with %d maps", overrideList.Size);
+#endif 
+		
+	g_MapOverrides = overrideList;
+	
+	int maxLength = GetStringMapImplodeSize(overrideList, 1, ImplodePart_Key);
+		
+	char[] newMapData = new char[maxLength];
+	int newLength = ImplodeStringMapToString(overrideList, "\n", newMapData, maxLength, ImplodePart_Key);
+	if (newLength < maxLength && newMapData[newLength] != '\n')
+	{
+		// do this to avoid a StrCat
+		newLength += strcopy(newMapData[newLength], maxLength, "\n") + 1;
+	}
+	
+	SetStringTableData(stringTableIndex, stringIndex, newMapData, newLength);
 }
 
 public void OnClientDisconnect_Post(int client)
@@ -457,7 +474,7 @@ public Action Command_CallVote(int client, const char[] command, int argc)
 					}
 				}
 			}
-			
+
 			if (overridesPresent)
 			{
 				PerformVisChecks(client, hVoteTypes);
@@ -548,7 +565,6 @@ public Action Command_CallVote(int client, const char[] command, int argc)
 	
 					GetClientName(targetClient, argument, sizeof(argument));
 				}
-				
 				case NativeVotesType_ChgLevel, NativeVotesType_NextLevel:
 				{
 					if (g_MapOverrides == null)
@@ -562,8 +578,7 @@ public Action Command_CallVote(int client, const char[] command, int argc)
 						GetCmdArg(2, map, sizeof(map));
 						g_MapOverrides.GetString(map, argument, sizeof(argument));
 					}
-				}
-				
+				}	
 				default:
 				{
 					GetCmdArg(2, argument, sizeof(argument));
@@ -581,6 +596,10 @@ public Action Command_CallVote(int client, const char[] command, int argc)
 			Call_PushCell(kickType);
 			Call_PushCell(target);
 			Call_Finish(result);
+            if (result >= Plugin_Handled)
+            {
+                return result;
+            }
 		}
 	}
 	
@@ -715,10 +734,10 @@ void OnVoteSelect(NativeVote vote, int client, int item)
 			g_ClientVotes[client] = item;
 			g_hVotes.Set(item, g_hVotes.Get(item) + 1);
 			g_NumVotes++;
-			
+
 			Game_UpdateVoteCounts(g_hVotes, g_TotalClients);
 			
-			if (g_Cvar_VoteChat.BoolValue || g_Cvar_VoteConsole.BoolValue || g_Cvar_VoteClientConsole.BoolValue)
+			if (g_ConVars[progress_chat].BoolValue || g_ConVars[progress_console].BoolValue || g_ConVars[progress_client_console].BoolValue)
 			{
 				char choice[128];
 				char name[MAX_NAME_LENGTH+1];
@@ -726,15 +745,15 @@ void OnVoteSelect(NativeVote vote, int client, int item)
 				
 				GetClientName(client, name, MAX_NAME_LENGTH);
 				
-				if (g_Cvar_VoteConsole.BoolValue)
+				if (g_ConVars[progress_console].BoolValue)
 				{
 					PrintToServer("[%s] %T", LOGTAG, "Voted For", LANG_SERVER, name, choice);
 				}
 				
-				if (g_Cvar_VoteChat.BoolValue || g_Cvar_VoteClientConsole.BoolValue)
+				if (g_ConVars[progress_chat].BoolValue || g_ConVars[progress_client_console].BoolValue)
 				{
 					char phrase[30];
-					
+
 					if (g_bRevoting[client])
 					{
 						strcopy(phrase, sizeof(phrase), "Changed Vote");
@@ -744,12 +763,23 @@ void OnVoteSelect(NativeVote vote, int client, int item)
 						strcopy(phrase, sizeof(phrase), "Voted For");
 					}
 					
-					if (g_Cvar_VoteChat.BoolValue)
+					if (g_ConVars[progress_chat].BoolValue)
 					{
-						PrintToChatAll("[%s] %t", LOGTAG, phrase, name, choice);
+						int r, g, b, a, color;
+						GetEntityRenderColor(client, r, g, b, a);
+						color = (r << 16) | (g << 8) | b;
+						if (color != 0xFFFFFF)
+						{
+							Format(name, sizeof(name), "{#%06X}%N\x01", color, client);
+						}
+						else
+						{
+							Format(name, sizeof(name), "{teamcolor}%N\x01", client);
+						}
+						CPrintToChatAllEx(client, "[%s] %t", LOGTAG, phrase, name, choice);
 					}
 					
-					if (g_Cvar_VoteClientConsole.BoolValue)
+					if (g_ConVars[progress_client_console].BoolValue)
 					{
 						for (int i = 1; i <= MaxClients; i++)
 						{
@@ -762,7 +792,6 @@ void OnVoteSelect(NativeVote vote, int client, int item)
 				}
 			}
 			
-			BuildVoteLeaders();
 			DrawHintProgress();
 			
 			OnSelect(g_hCurVote, client, item);
@@ -937,7 +966,7 @@ VoteEnd(Handle:vote)
 		
 		if (!SendResultCallback(vote, num_votes, num_items, votes))
 		{
-			new Handle:handler = Data_GetHandler(g_hCurVote);
+			Handle handler = Data_GetHandler(g_hCurVote);
 			
 			Call_StartForward(handler);
 			Call_PushCell(g_CurVote);
@@ -952,7 +981,7 @@ VoteEnd(Handle:vote)
 
 bool:SendResultCallback(Handle:vote, num_votes, num_items, const votes[][])
 {
-	new Handle:voteResults = Data_GetResultCallback(g_CurVote);
+	Handle voteResults = Data_GetResultCallback(g_CurVote);
 	if (GetForwardFunctionCount(voteResults) == 0)
 	{
 		return false;
@@ -973,7 +1002,7 @@ bool:SendResultCallback(Handle:vote, num_votes, num_items, const votes[][])
 	new client_votes[MaxClients];
 	
 	new num_clients;
-	for (new i = 1; i <= MaxClients; i++)
+	for (int i = 1; i <= MaxClients; i++)
 	{
 		if (g_ClientVotes[i] > VOTE_PENDING)
 		{
@@ -1000,7 +1029,9 @@ bool:SendResultCallback(Handle:vote, num_votes, num_items, const votes[][])
 
 void DrawHintProgress()
 {
-	if (!g_Cvar_VoteHintbox.BoolValue)
+	bool showHintbox = g_ConVars[progress_hintbox].BoolValue;
+	bool showHintCaption = g_ConVars[progress_hintcaption] != null && g_ConVars[progress_hintcaption].BoolValue;
+	if (!showHintbox && !showHintCaption)
 	{
 		return;
 	}
@@ -1014,12 +1045,74 @@ void DrawHintProgress()
 	
 	int iTimeRemaining = RoundFloat(timeRemaining);
 
-	PrintHintTextToAll("%t%s", "Vote Count", g_NumVotes, g_TotalClients, iTimeRemaining, g_LeaderList);
+	NativeVotesType voteType = Data_GetType(g_hCurVote);
+	bool isMultVote = (voteType == NativeVotesType_Custom_Mult || voteType == NativeVotesType_NextLevelMult);
+	char leaderList[1024];
+	if (isMultVote)
+	{
+		BuildVoteLeaders(leaderList, sizeof(leaderList));
+	}
+	else
+	{
+		leaderList[0] = '\0';
+	}
+
+	for (int client = 1; client <= MaxClients; client++)
+	{
+		if (!IsClientInGame(client) || IsFakeClient(client))
+			continue;
+
+		SetGlobalTransTarget(client);
+		if (showHintbox)
+		{
+			if (isMultVote)
+				PrintHintText(client, "%t\n%s", "Vote Count", g_NumVotes, g_TotalClients, iTimeRemaining, leaderList);
+			else
+				PrintHintText(client, "%t", "Vote Count", g_NumVotes, g_TotalClients, iTimeRemaining);
+		}
+		if (showHintCaption)
+		{
+			char baseText[TRANSLATION_LENGTH];
+			Format(baseText, sizeof(baseText), "%t", "Vote Count", g_NumVotes, g_TotalClients, iTimeRemaining);
+			if (isMultVote && leaderList[0] != '\0')
+			{
+				int baseLen = strlen(baseText);
+				int maxLeaderLen = 256 - baseLen - 1;
+				if (maxLeaderLen < 1)
+				{
+					char caption[1024];
+					Format(caption, sizeof(caption), "%t", "Vote Count", g_NumVotes, g_TotalClients, iTimeRemaining);
+					SendInstructorHint(client, caption);
+				}
+				else
+				{
+					char[] cappedLeaders = new char[maxLeaderLen + 1];
+					BuildVoteLeaders(cappedLeaders, maxLeaderLen + 1);
+					char caption[1024];
+					Format(caption, sizeof(caption), "%s\n%s", baseText, cappedLeaders);
+					SendInstructorHint(client, caption);
+				}
+			}
+			else
+			{
+				char caption[1024];
+				Format(caption, sizeof(caption), "%t", "Vote Count", g_NumVotes, g_TotalClients, iTimeRemaining);
+				SendInstructorHint(client, caption);
+			}
+		}
+	}
 }
 
-void BuildVoteLeaders()
+void BuildVoteLeaders(char[] leaderList, int leaderListSize)
 {
-	if (g_NumVotes == 0 || !g_Cvar_VoteHintbox.BoolValue)
+	if (leaderListSize <= 1)
+	{
+		return;
+	}
+
+	leaderList[0] = '\0';
+
+	if (g_NumVotes == 0)
 	{
 		return;
 	}
@@ -1030,18 +1123,24 @@ void BuildVoteLeaders()
 	int[][] votes = new int[slots][2];
 	
 	int num_items = Internal_GetResults(votes);
-	
-	/* Take the top 3 (if applicable) and draw them */
-	g_LeaderList[0] = '\0';
-	
-	for (int i = 0; i < num_items && i < 3; i++)
+
+	/* Build the full leaderboard */
+	for (int i = 0; i < num_items; i++)
 	{
 		int cur_item = votes[i][VOTEINFO_ITEM_INDEX];
-		char choice[256];
+		char choice[1024];
 		Data_GetItemDisplay(g_hCurVote, cur_item, choice, sizeof(choice));
-		Format(g_LeaderList, sizeof(g_LeaderList), "%s\n%i. %s: (%i)", g_LeaderList, i+1, choice, votes[i][VOTEINFO_ITEM_VOTES]);
+		char line[1024];
+		Format(line, sizeof(line), "%i. %s: (%i)", i + 1, choice, votes[i][VOTEINFO_ITEM_VOTES]);
+		if (i == 0)
+		{
+			Format(leaderList, leaderListSize, "%s", line);
+		}
+		else
+		{
+			Format(leaderList, leaderListSize, "%s\n%s", leaderList, line);
+		}
 	}
-	
 }
 
 public int SortVoteItems(int[] a, int[] b, const int[][] array, Handle hndl)
@@ -1075,7 +1174,14 @@ void DecrementPlayerCount()
 
 void EndVoting()
 {
-	int voteDelay = g_Cvar_VoteDelay.IntValue;
+	for (int client = 1; client <= MaxClients; client++)
+	{
+		if (!IsClientInGame(client) || !IsClientConnected(client) || IsFakeClient(client))
+			continue;
+		EndInstructorHint(client);
+	}
+	
+	int voteDelay = g_ConVars[vote_delay].IntValue;
 	if (voteDelay < 1)
 	{
 		g_NextVote = 0;
@@ -1145,7 +1251,7 @@ bool StartVote(NativeVote vote, int num_clients, int[] clients, int max_time, in
 	/* Due to hibernating servers, we no longer use GameTime, but instead standard timestamps.
 	 */
 
-	int voteDelay = g_Cvar_VoteDelay.IntValue;
+	int voteDelay = g_ConVars[vote_delay].IntValue;
 	if (voteDelay < 1)
 	{
 		g_NextVote = 0;
@@ -1206,7 +1312,7 @@ bool DoClientVote(NativeVote vote, int[] clients, int num_clients)
 	
 	if (totalPlayers > 0)
 	{
-		Game_DisplayVote(vote, realClients, totalPlayers);
+		Game_DisplayVote(vote, realClients, totalPlayers, (g_fStartTime + g_VoteTime) - GetGameTime());
 		return true;
 	}
 	else
@@ -1222,6 +1328,15 @@ bool InitializeVoting(NativeVote vote, int time, int flags)
 		return false;
 	}
 	
+	if (g_hVoteTimer != null)
+	{
+		delete g_hVoteTimer;
+	}
+	if (g_hDisplayTimer != null)
+	{
+		delete g_hDisplayTimer;
+	}
+
 	Internal_Reset();
 	
 	/* Mark all clients as not voting */
@@ -1261,7 +1376,8 @@ void StartVoting()
 
 	g_TotalClients = g_Clients;
 
-	/* By now we know how many clients were set.
+	/* 
+	 * By now we know how many clients were set.
 	 * If there are none, we should end IMMEDIATELY.
 	 */
 	if (g_Clients == 0)
@@ -1300,8 +1416,7 @@ void StartVoting()
 
 public Action DisplayTimer(Handle timer)
 {
-	DrawHintProgress();
-	if (--g_TimeLeft == 0)
+	if (!Internal_IsVoteInProgress() || --g_TimeLeft <= 0)
 	{
 		if (g_hDisplayTimer != null)
 		{
@@ -1310,7 +1425,7 @@ public Action DisplayTimer(Handle timer)
 		}
 		return Plugin_Stop;
 	}
-	
+	DrawHintProgress();
 	return Plugin_Continue;
 }
 
@@ -1385,17 +1500,22 @@ void Internal_Reset(bool cancel=false)
 	g_hCurVote = null;
 	g_NumVotes = 0;
 	g_bCancelled = false;
-	g_LeaderList[0] = '\0';
 	g_TotalClients = 0;
 	
 	if (g_hDisplayTimer != null)
 	{
 		delete g_hDisplayTimer;
 	}
-	
+
+	Game_ResetVote(null);
+
 	if (!cancel)
 	{
-		CreateTimer(5.0, Game_ResetVote, TIMER_FLAG_NO_MAPCHANGE);
+		if (g_hVoteTimer != null)
+		{
+			delete g_hVoteTimer;
+		}
+		g_hVoteTimer = CreateTimer(5.0, Game_ResetVote, TIMER_FLAG_NO_MAPCHANGE);
 	}
 }
 
@@ -1406,9 +1526,7 @@ bool Internal_IsVoteInProgress()
 
 bool Internal_IsClientInVotePool(int client)
 {
-	if (client < 1
-		|| client > MaxClients
-		|| g_hCurVote == null)
+	if (client < 1 || client > MaxClients || g_hCurVote == null)
 	{
 		return false;
 	}
@@ -1442,8 +1560,7 @@ bool Internal_RedrawToClient(int client, bool revotes)
 	//Game_DisplayVoteFail(g_hCurVote, NativeVotesFail_Generic, client);
 	
 	// No, display a vote pass screen because that's nicer and we can customize it.
-	// Note: This isn't inside the earlier if because some players have had issues where the display
-	//   doesn't always appear the first time.
+	// @note This isn't inside the earlier if because some players have had issues where the display doesn't always appear the first time.
 	char revotePhrase[128];
 	Format(revotePhrase, sizeof(revotePhrase), "%T", "NativeVotes Revote", client);
 	Game_DisplayVotePassCustom(g_hCurVote, revotePhrase, client);
@@ -1475,7 +1592,7 @@ public Action RedrawTimer(Handle timer, DataPack data)
 	
 	if (Internal_IsVoteInProgress() && !Internal_IsCancelling() && vote == g_hCurVote)
 	{
-		Game_DisplayVoteToOne(vote, client);
+		Game_DisplayVoteToOne(vote, client, (g_fStartTime + g_VoteTime) - GetGameTime());
 	}
 	
 	return Plugin_Stop;
@@ -1532,7 +1649,7 @@ void PerformVisChecks(int client, ArrayList hVoteTypes)
 //----------------------------------------------------------------------------
 // Natives
 
-// native bool:NativeVotes_IsVoteTypeSupported(NativeVotesType:voteType);
+// native bool NativeVotes_IsVoteTypeSupported(NativeVotesType voteType);
 public int Native_IsVoteTypeSupported(Handle plugin, int numParams)
 {
 	NativeVotesType type = GetNativeCell(1);
@@ -1540,8 +1657,7 @@ public int Native_IsVoteTypeSupported(Handle plugin, int numParams)
 	return Game_CheckVoteType(type);
 }
 
-// native Handle:NativeVotes_Create(MenuHandler:handler, NativeVotesType:voteType,
-//	MenuAction:actions=NATIVEVOTES_ACTIONS_DEFAULT);
+// native Handle NativeVotes_Create(MenuHandler handler, NativeVotesType voteType, MenuAction actions = NATIVEVOTES_ACTIONS_DEFAULT);
 public int Native_Create(Handle plugin, int numParams)
 {
 	Function handler = GetNativeFunction(1);
@@ -1565,6 +1681,7 @@ public int Native_Create(Handle plugin, int numParams)
 	
 	if (voteType != NativeVotesType_NextLevelMult && voteType != NativeVotesType_Custom_Mult)
 	{
+		SetGlobalTransTarget(LANG_SERVER);
 		Data_AddItem(vote, "yes", "Yes");
 		Data_AddItem(vote, "no", "No");
 	}
@@ -1576,14 +1693,14 @@ public int Native_Create(Handle plugin, int numParams)
 	return view_as<int>(vote);
 }
 
-// native Handle:NativeVotes_Close(Handle:vote);
+// native Handle NativeVotes_Close(Handle vote);
 public int Native_Close(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	
 	if (vote == null)
 	{
-		return;
+		return 0;
 	}
 	
 	if (g_hCurVote == vote)
@@ -1591,28 +1708,30 @@ public int Native_Close(Handle plugin, int numParams)
 		CancelVoting();
 		g_hCurVote = null;
 
-/*		
+		/*		
 		if (g_hVoteTimer != INVALID_HANDLE)
 		{
 			KillTimer(g_hVoteTimer);
 			g_hVoteTimer = INVALID_HANDLE;
 		}
-*/
+		*/
 	}
 	
 	// This bit is necessary because the Forward system appears to not remove these when the forward Handle is closed
 	// This was necessary in SM 1.5.x, but has a REALLY high probability of crashing in SM 1.6, plus is no longer needed
-	//new Handle:menuForward = Data_GetHandler(vote);
+	//Handle menuForward = Data_GetHandler(vote);
 	//RemoveAllFromForward(menuForward, plugin);
 	
-	//new Handle:voteResults = Data_GetResultCallback(vote);
+	//Handle voteResults = Data_GetResultCallback(vote);
 	//RemoveAllFromForward(voteResults, plugin);
 	
 	// Do the datatype-specific close operations
 	Data_CloseVote(vote);
+
+	return 0;
 }
 
-// native bool:NativeVotes_Display(Handle:vote, clients[], numClients, time, flags=0);
+// native bool NativeVotes_Display(Handle vote, int clients[], int numClients, int time, int flags=0);
 public int Native_Display(Handle plugin, int numParams)
 {
 	if (Internal_IsVoteInProgress())
@@ -1624,10 +1743,15 @@ public int Native_Display(Handle plugin, int numParams)
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return false;
+		return 0;
 	}
 	
 	int count = GetNativeCell(3);
+	if (count <= 0)
+	{
+		return 0;
+	}
+	
 	int[] clients = new int[count];
 	GetNativeArray(2, clients, count);
 	
@@ -1648,21 +1772,21 @@ public int Native_Display(Handle plugin, int numParams)
 	
 }
 
-// native bool:NativeVotes_AddItem(Handle:vote, const String:info[], const String:display[]);
+// native bool NativeVotes_AddItem(Handle vote, const char[] info, const char[] display);
 public int Native_AddItem(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return false;
+		return 0;
 	}
 
 	NativeVotesType voteType = Data_GetType(vote);
 	
 	if (voteType != NativeVotesType_NextLevelMult && voteType != NativeVotesType_Custom_Mult)
 	{
-		return false;
+		return 0;
 	}
 
 	char info[256];
@@ -1673,21 +1797,21 @@ public int Native_AddItem(Handle plugin, int numParams)
 	return Data_AddItem(vote, info, display);
 }
 
-// native bool:NativeVotes_InsertItem(Handle:vote, position, const String:info[], const String:display[]);
+// native bool NativeVotes_InsertItem(Handle vote, int position, const char[] info, const char[] display);
 public int Native_InsertItem(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return false;
+		return 0;
 	}
 
 	NativeVotesType voteType = Data_GetType(vote);
 	
 	if (voteType != NativeVotesType_NextLevelMult && voteType != NativeVotesType_Custom_Mult)
 	{
-		return false;
+		return 0;
 	}
 
 	int position = GetNativeCell(2);
@@ -1695,7 +1819,7 @@ public int Native_InsertItem(Handle plugin, int numParams)
 	if (position < 0)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "Vote index can't be negative: %d", position);
-		return false;
+		return 0;
 	}
 	
 	char info[256];
@@ -1707,21 +1831,21 @@ public int Native_InsertItem(Handle plugin, int numParams)
 	
 }
 
-// native bool:NativeVotes_RemoveItem(Handle:vote, position);
+// native bool NativeVotes_RemoveItem(Handle vote, int position);
 public int Native_RemoveItem(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return false;
+		return 0;
 	}
 	
 	NativeVotesType voteType = Data_GetType(vote);
 	
 	if (voteType != NativeVotesType_NextLevelMult && voteType != NativeVotesType_Custom_Mult)
 	{
-		return false;
+		return 0;
 	}
 
 	int position = GetNativeCell(2);
@@ -1729,32 +1853,29 @@ public int Native_RemoveItem(Handle plugin, int numParams)
 	return Data_RemoveItem(vote, position);
 }
 
-// native NativeVotes_RemoveAllItems(Handle:vote);
+// native NativeVotes_RemoveAllItems(Handle vote);
 public int Native_RemoveAllItems(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	Data_RemoveAllItems(vote);
+
+	return 0;
 }
 
-// native bool:NativeVotes_GetItem(Handle:vote, 
-//						position, 
-//						String:infoBuf[], 
-//						infoBufLen,
-//						String:dispBuf[]="",
-//						dispBufLen=0);
+// native bool NativeVotes_GetItem(Handle vote, int position, const char[] infoBuf, int infoBufLen, const char[] dispBuf = "", int dispBufLen = 0);
 public int Native_GetItem(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	int position = GetNativeCell(2);
@@ -1774,9 +1895,11 @@ public int Native_GetItem(Handle plugin, int numParams)
 			SetNativeString(5, display, displayLength);
 		}
 	}
+
+	return 0;
 }
 
-// native NativeVotes_GetItemCount(Handle:vote);
+// native NativeVotes_GetItemCount(Handle vote);
 public int Native_GetItemCount(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
@@ -1789,14 +1912,14 @@ public int Native_GetItemCount(Handle plugin, int numParams)
 	return Data_GetItemCount(vote);
 }
 
-// native NativeVotes_GetDetails(Handle:vote, String:buffer[], maxlength);
+// native NativeVotes_GetDetails(Handle vote, const char[] buffer, int maxlength);
 public int Native_GetDetails(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	int len = GetNativeCell(3);
@@ -1806,34 +1929,37 @@ public int Native_GetDetails(Handle plugin, int numParams)
 	Data_GetDetails(vote, details, len);
 	
 	SetNativeString(2, details, len);
+
+	return 0;
 }
 
-// native NativeVotes_SetDetails(Handle:vote, String:fmt[], any:...);
+// native NativeVotes_SetDetails(Handle vote, const char[] fmt, any:...);
 public int Native_SetDetails(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	char details[MAX_VOTE_DETAILS_LENGTH];
 
-	//SetGlobalTransTarget(LANG_SERVER);
 	FormatNativeString(0, 2, 3, sizeof(details), _, details);
 	
 	Data_SetDetails(vote, details);
+
+	return 0;
 }
 
-// native NativeVotes_GetDetails(Handle:vote, String:buffer[], maxlength);
+// native NativeVotes_GetDetails(Handle vote, const char[] buffer, int maxlength);
 public int Native_GetTitle(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	int len = GetNativeCell(3);
@@ -1843,27 +1969,30 @@ public int Native_GetTitle(Handle plugin, int numParams)
 	Data_GetTitle(vote, title, len);
 	
 	SetNativeString(2, title, len);
+
+	return 0;
 }
 
-// native NativeVotes_SetTitle(Handle:vote, String:fmt[], any:...);
+// native NativeVotes_SetTitle(Handle vote, const char[] fmt, any:...);
 public int Native_SetTitle(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	char details[MAX_VOTE_DETAILS_LENGTH];
 	
-	//SetGlobalTransTarget(LANG_SERVER);
 	FormatNativeString(0, 2, 3, sizeof(details), _, details);
 	
 	Data_SetTitle(vote, details);
+
+	return 0;
 }
 
-// native bool:NativeVotes_IsVoteInProgress();
+// native bool NativeVotes_IsVoteInProgress();
 public int Native_IsVoteInProgress(Handle plugin, int numParams)
 {
 	return Internal_IsVoteInProgress() || Game_IsVoteInProgress();
@@ -1875,7 +2004,7 @@ public int Native_GetMaxItems(Handle plugin, int numParams)
 	return Game_GetMaxItems();
 }
 
-// native NativeVotes_GetOptionFlags(Handle:vote);
+// native NativeVotes_GetOptionFlags(Handle vote);
 public int Native_GetOptionFlags(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
@@ -1888,14 +2017,14 @@ public int Native_GetOptionFlags(Handle plugin, int numParams)
 	return Data_GetFlags(vote);
 }
 
-// native NativeVotes_SetOptionFlags(Handle:vote, flags);
+// native NativeVotes_SetOptionFlags(Handle vote, flags);
 public int Native_SetOptionFlags(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	int flags = GetNativeCell(2);
@@ -1904,6 +2033,8 @@ public int Native_SetOptionFlags(Handle plugin, int numParams)
 	flags &= (MENUFLAG_BUTTON_NOVOTE);
 	
 	Data_SetFlags(vote, flags);
+
+	return 0;
 }
 
 // native bool NativeVotes_SetNoVoteButton(Handle vote, bool button);
@@ -1939,20 +2070,22 @@ public int Native_Cancel(Handle plugin, int numParams)
 	if (!Internal_IsVoteInProgress())
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "No vote is in progress");
-		return;
+		return 0;
 	}
 	
 	CancelVoting();
+
+	return 0;
 }
 
-// native NativeVotes_SetResultCallback(Handle:vote, NativeVotes_VoteHandler:callback);
+// native NativeVotes_SetResultCallback(Handle vote, NativeVotes_VoteHandler callback);
 public int Native_SetResultCallback(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	Function handler = GetNativeFunction(2);
@@ -1960,7 +2093,7 @@ public int Native_SetResultCallback(Handle plugin, int numParams)
 	if (handler == INVALID_FUNCTION)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes_VoteHandler is invalid");
-		return;
+		return 0;
 	}
 	
 	Handle voteResults = Data_GetResultCallback(vote);
@@ -1970,6 +2103,8 @@ public int Native_SetResultCallback(Handle plugin, int numParams)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes_VoteHandler cannot be added to forward");
 	}
+
+	return 0;
 }
 
 // native NativeVotes_CheckVoteDelay();
@@ -1984,12 +2119,12 @@ public int Native_CheckVoteDelay(Handle plugin, int numParams)
 	return (g_NextVote - curTime);
 }
 
-// native bool:NativeVotes_IsClientInVotePool(client);
+// native bool NativeVotes_IsClientInVotePool(int client);
 public int Native_IsClientInVotePool(Handle plugin, int numParams)
 {
 	int client = GetNativeCell(1);
 	
-	if (client <= 0 || client > MaxClients)
+	if (!client || client > MaxClients)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "Invalid client index %d", client);
 		return false;
@@ -2004,7 +2139,7 @@ public int Native_IsClientInVotePool(Handle plugin, int numParams)
 	return Internal_IsClientInVotePool(client);
 }
 
-// native bool:NativeVotes_RedrawClientVote(client, bool:revotes=true);
+// native bool NativeVotes_RedrawClientVote(int client, bool revotes = true);
 public int Native_RedrawClientVote(Handle plugin, int numParams)
 {
 	int client = GetNativeCell(1);
@@ -2017,9 +2152,9 @@ public int Native_RedrawClientVote(Handle plugin, int numParams)
 	
 	if (!Internal_IsVoteInProgress())
 	{
-		// When revoting in TF2, NativeVotes_IsVoteInProgress always gets skipped because of Game_IsVoteInProgress() 
-		// 	TF2s vote controller will stay alive a few seconds after the vote is complete
-		// 	If one tries to revote right as a vote completes, it will throw an error
+		// When revoting in TF2, NativeVotes_IsVoteInProgress always gets skipped because of Game_IsVoteInProgress()
+		// TF2's vote controller will stay alive a few seconds after the vote is complete
+		// If one tries to revote right as a vote completes, it will throw an error
 		LogError("No vote is in progress");
 		return false;
 	}
@@ -2039,7 +2174,7 @@ public int Native_RedrawClientVote(Handle plugin, int numParams)
 	return Internal_RedrawToClient(client, revote);
 }
 
-// native NativeVotesType:NativeVotes_GetType(Handle:vote);
+// native NativeVotesType NativeVotes_GetType(Handle vote);
 public int Native_GetType(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
@@ -2052,7 +2187,7 @@ public int Native_GetType(Handle plugin, int numParams)
 	return view_as<int>(Data_GetType(vote));
 }
 
-// native NativeVotes_GetTeam(Handle:vote);
+// native NativeVotes_GetTeam(Handle vote);
 public int Native_GetTeam(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
@@ -2066,14 +2201,14 @@ public int Native_GetTeam(Handle plugin, int numParams)
 	
 }
 
-// native NativeVotes_SetTeam(Handle:vote, team);
+// native NativeVotes_SetTeam(Handle vote, int team);
 public int Native_SetTeam(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	int team = GetNativeCell(2);
@@ -2083,7 +2218,7 @@ public int Native_SetTeam(Handle plugin, int numParams)
 	if (team >= GetTeamCount())
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "Team %d is invalid", team);
-		return;
+		return 0;
 	}
 	
 	if (g_EngineVersion == Engine_TF2 && team == NATIVEVOTES_ALL_TEAMS)
@@ -2092,9 +2227,11 @@ public int Native_SetTeam(Handle plugin, int numParams)
 	}
 	
 	Data_SetTeam(vote, team);
+
+	return 0;
 }
 
-// native NativeVotes_GetInitiator(Handle:vote);
+// native NativeVotes_GetInitiator(Handle vote);
 public int Native_GetInitiator(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
@@ -2107,28 +2244,30 @@ public int Native_GetInitiator(Handle plugin, int numParams)
 	return Data_GetInitiator(vote);
 }
 
-// native NativeVotes_SetInitiator(Handle:vote, client);
+// native int NativeVotes_SetInitiator(Handle vote, int client);
 public int Native_SetInitiator(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	int initiator = GetNativeCell(2);
 	Data_SetInitiator(vote, initiator);
+
+	return 0;
 }
 
-// native NativeVotes_DisplayPass(Handle:vote, const String:details[]="");
+// native NativeVotes_DisplayPass(Handle vote, const char[] details = "");
 public int Native_DisplayPass(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 
 	if (numParams >= 2)
@@ -2143,16 +2282,17 @@ public int Native_DisplayPass(Handle plugin, int numParams)
 		Game_DisplayVotePass(vote);		
 	}
 
+	return 0;
 }
 
-// native NativeVotes_DisplayPassCustomToOne(Handle:vote, client, const String:format[], any:...);
+// native NativeVotes_DisplayPassCustomToOne(Handle vote, client, const char[] format, any:...);
 public int Native_DisplayPassCustomToOne(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 
 	int client = GetNativeCell(2);
@@ -2163,16 +2303,18 @@ public int Native_DisplayPassCustomToOne(Handle plugin, int numParams)
 	FormatNativeString(0, 3, 4, TRANSLATION_LENGTH, _, translation);
 
 	Game_DisplayVotePassCustom(vote, translation, client);
+
+	return 0;
 }
 
-// native NativeVotes_DisplayPassEx(Handle:vote, NativeVotesPassType:passType, const String:details[]="");
+// native NativeVotes_DisplayPassEx(Handle vote, NativeVotesPassType passType, const char[] details = "");
 public int Native_DisplayPassEx(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	NativeVotesPassType passType = view_as<NativeVotesPassType>(GetNativeCell(2));
@@ -2185,7 +2327,6 @@ public int Native_DisplayPassEx(Handle plugin, int numParams)
 	if (numParams >= 3)
 	{
 		char winner[TRANSLATION_LENGTH];
-		//SetGlobalTransTarget(LANG_SERVER);
 		FormatNativeString(0, 3, 4, sizeof(winner), _, winner);
 		
 		Game_DisplayVotePassEx(vote, passType, winner);
@@ -2194,6 +2335,8 @@ public int Native_DisplayPassEx(Handle plugin, int numParams)
 	{
 		Game_DisplayVotePassEx(vote, passType);
 	}
+
+	return 0;
 }
 
 // native NativeVotes_DisplayRawPass(NativeVotesPassType:passType, const String:details[]="", team=NATIVEVOTES_ALL_TEAMS);
@@ -2222,7 +2365,7 @@ public Native_DisplayRawPass(Handle:plugin, numParams)
 }
 */
 
-// native NativeVotes_DisplayRawPassToOne(client, NativeVotesPassType:passType, const String:details[]="", team=NATIVEVOTES_ALL_TEAMS);
+// native NativeVotes_DisplayRawPassToOne(int client, NativeVotesPassType passType, const char[] details = "", int team = NATIVEVOTES_ALL_TEAMS);
 public int Native_DisplayRawPassToOne(Handle plugin, int numParams)
 {
 	int  client = GetNativeCell(1);
@@ -2252,9 +2395,10 @@ public int Native_DisplayRawPassToOne(Handle plugin, int numParams)
 	{
 		Game_DisplayRawVotePass(passType, team, client);
 	}
-}
 
-// native NativeVotes_DisplayRawPassCustomToOne(client, team, const String:format[], any:...);
+	return 0;
+}
+// native NativeVotes_DisplayRawPassCustomToOne(int client, int team, const char[] format, any:...);
 public int Native_DisplayRawPassCustomToOne(Handle plugin, int numParams)
 {
 	int client = GetNativeCell(1);
@@ -2266,24 +2410,28 @@ public int Native_DisplayRawPassCustomToOne(Handle plugin, int numParams)
 	FormatNativeString(0, 3, 4, TRANSLATION_LENGTH, _, translation);
 
 	Game_DisplayRawVotePassCustom(translation, team, client);
+
+	return 0;
 }
 
-// native NativeVotes_DisplayFail(Handle:vote, NativeVotesFailType:reason=NativeVotesFail_Generic);
+// native NativeVotes_DisplayFail(Handle vote, NativeVotesFailType reason = NativeVotesFail_Generic);
 public int Native_DisplayFail(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	NativeVotesFailType reason = view_as<NativeVotesFailType>(GetNativeCell(2));
 
 	Game_DisplayVoteFail(vote, reason);
+
+	return 0;
 }
 
-// native NativeVotes_DisplayRawFail(NativeVotesFailType:reason=NativeVotesFail_Generic, team=NATIVEVOTES_ALL_TEAMS);
+// native NativeVotes_DisplayRawFail(NativeVotesFailType reason = NativeVotesFail_Generic, int team = NATIVEVOTES_ALL_TEAMS);
 public int Native_DisplayRawFail(Handle plugin, int numParams)
 {
 	int size = GetNativeCell(2);
@@ -2300,17 +2448,19 @@ public int Native_DisplayRawFail(Handle plugin, int numParams)
 	}
 	
 	Game_DisplayRawVoteFail(clients, size, reason, team);
+
+	return 0;
 }
 
-// native NativeVotes_DisplayRawFailToOne(client, NativeVotesFailType:reason=NativeVotesFail_Generic, team=NATIVEVOTES_ALL_TEAMS);
+// native NativeVotes_DisplayRawFailToOne(int client, NativeVotesFailType reason = NativeVotesFail_Generic, int team = NATIVEVOTES_ALL_TEAMS);
 /*
-public Native_DisplayRawFailToOne(Handle:plugin, numParams)
+public Native_DisplayRawFailToOne(Handle plugin, int numParams)
 {
-	new client = GetNativeCell(1);
+	int client = GetNativeCell(1);
 	
-	new NativeVotesFailType:reason = NativeVotesFailType:GetNativeCell(2);
+	NativeVotesFailType reason = view_as<NativeVotesFailType>(GetNativeCell(2));
 	
-	new team = GetNativeCell(3);
+	int team = GetNativeCell(3);
 	
 	if (g_EngineVersion == Engine_TF2 && team == NATIVEVOTES_ALL_TEAMS)
 	{
@@ -2320,7 +2470,7 @@ public Native_DisplayRawFailToOne(Handle:plugin, numParams)
 	Game_DisplayRawVoteFail(reason, team, client);
 }
 */
-// native NativeVotes_GetTarget(Handle:vote);
+// native NativeVotes_GetTarget(Handle vote);
 public int Native_GetTarget(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
@@ -2341,14 +2491,14 @@ public int Native_GetTarget(Handle plugin, int numParams)
 	return GetClientOfUserId(target);
 }
 
-// native NativeVotes_GetTargetSteam(Handle:vote, String:buffer[], maxlength);
+// native NativeVotes_GetTargetSteam(Handle vote, const char[] buffer, maxlength);
 public int Native_GetTargetSteam(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	int size = GetNativeCell(3);
@@ -2356,16 +2506,18 @@ public int Native_GetTargetSteam(Handle plugin, int numParams)
 	GetNativeString(2, steamId, size);
 	
 	Data_GetTargetSteam(vote, steamId, size);
+
+	return 0;
 }
 
-// native NativeVotes_SetTarget(Handle:vote, client, bool:setDetails=true);
+// native NativeVotes_SetTarget(Handle vote, int client, bool setDetails = true);
 public int Native_SetTarget(Handle plugin, int numParams)
 {
 	NativeVote vote = GetNativeCell(1);
 	if (vote == null)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "NativeVotes handle %x is invalid", vote);
-		return;
+		return 0;
 	}
 	
 	int client = GetNativeCell(2);
@@ -2373,13 +2525,13 @@ public int Native_SetTarget(Handle plugin, int numParams)
 	if (client < 1 || client > MaxClients || !IsClientConnected(client))
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "Invalid client index %d", client);
-		return;
+		return 0;
 	}
 	
 	int userid;
-	char steamId[20];
+	char steamId[MAX_AUTHID_LENGTH];
 	
-	if (client <= 0)
+	if (!client)
 	{
 		userid = 0;
 		steamId = "";
@@ -2410,15 +2562,16 @@ public int Native_SetTarget(Handle plugin, int numParams)
 			Data_SetDetails(vote, "");
 		}
 	}
+	return 0;
 }
 
-// native bool:NativeVotes_AreVoteCommandsSupported();
+// native bool NativeVotes_AreVoteCommandsSupported();
 public int Native_AreVoteCommandsSupported(Handle plugin, int numParams)
 {
 	return Game_AreVoteCommandsSupported();
 }
 
-// native NativeVotes_RegisterVoteCommand(NativeVotesOverride:overrideType, NativeVotes_CallVoteHandler:callHandler, NativeVotes_CallVoteVisCheck:visHandler=INVALID_FUNCTION);
+// native NativeVotes_RegisterVoteCommand(NativeVotesOverride overrideType, NativeVotes_CallVoteHandler callHandler, NativeVotes_CallVoteVisCheck visHandler = INVALID_FUNCTION);
 public int Native_RegisterVoteCommand(Handle plugin, int numParams)
 {
 	NativeVotesOverride overrideType = GetNativeCell(1);
@@ -2430,13 +2583,13 @@ public int Native_RegisterVoteCommand(Handle plugin, int numParams)
 	if (overrideType > NativeVotesOverride_Count)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "Override Type %d is not supported by this version of NativeVotes", overrideType);
-		return;
+		return 0;
 	}
 	
 	if (callVoteHandler == INVALID_FUNCTION)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "CallVoteHandler function was invalid");
-		return;
+		return 0;
 	}
 	
 	AddToForward(g_CallVotes[overrideType].CallVote_Forward, plugin, callVoteHandler);
@@ -2445,9 +2598,11 @@ public int Native_RegisterVoteCommand(Handle plugin, int numParams)
 	{
 		AddToForward(g_CallVotes[overrideType].CallVote_Vis, plugin, visHandler);
 	}
+
+	return 0;
 }
 
-// native NativeVotes_UnregisterVoteCommand(NativeVotesOverride:overrideType, NativeVotes_CallVoteHandler:callHandler, NativeVotes_CallVoteVisCheck:visHandler=INVALID_FUNCTION);
+// native NativeVotes_UnregisterVoteCommand(NativeVotesOverride overrideType, NativeVotes_CallVoteHandler callHandler, NativeVotes_CallVoteVisCheck visHandler=INVALID_FUNCTION);
 public int Native_UnregisterVoteCommand(Handle plugin, int numParams)
 {
 	NativeVotesOverride overrideType = GetNativeCell(1);
@@ -2457,13 +2612,13 @@ public int Native_UnregisterVoteCommand(Handle plugin, int numParams)
 	if (overrideType > NativeVotesOverride_Count)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "Override Type %d is not supported by this version of NativeVotes", overrideType);
-		return;
+		return 0;
 	}
 	
 	if (callVoteHandler == INVALID_FUNCTION)
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "CallVoteHandler function was invalid");
-		return;
+		return 0;
 	}
 	
 	RemoveFromForward(g_CallVotes[overrideType].CallVote_Forward, plugin, callVoteHandler);
@@ -2472,9 +2627,11 @@ public int Native_UnregisterVoteCommand(Handle plugin, int numParams)
 	{
 		RemoveFromForward(g_CallVotes[overrideType].CallVote_Vis, plugin, visHandler);
 	}
+
+	return 0;
 }
 
-// native NativeVotes_DisplayCallVoteFail(client, NativeVotesCallFailType:reason, time=0);
+// native NativeVotes_DisplayCallVoteFail(int client, NativeVotesCallFailType reason, int time=0);
 public int Native_DisplayCallVoteFail(Handle plugin, int numParams)
 {
 	int client = GetNativeCell(1);
@@ -2482,7 +2639,7 @@ public int Native_DisplayCallVoteFail(Handle plugin, int numParams)
 	if (client < 1 || client > MaxClients || !IsClientConnected(client))
 	{
 		ThrowNativeError(SP_ERROR_NATIVE, "Invalid client index %d", client);
-		return;
+		return 0;
 	}
 	
 	NativeVotesCallFailType reason = GetNativeCell(2);
@@ -2490,9 +2647,11 @@ public int Native_DisplayCallVoteFail(Handle plugin, int numParams)
 	int time = GetNativeCell(3);
 	
 	Game_DisplayCallVoteFail(client, reason, time);
+
+	return 0;
 }
 
-// native Action:NativeVotes_RedrawVoteTitle(const String:text[]);
+// native Action NativeVotes_RedrawVoteTitle(const char[] text);
 public int Native_RedrawVoteTitle(Handle plugin, int numParams)
 {
 	if (!g_curDisplayClient)
@@ -2511,7 +2670,7 @@ public int Native_RedrawVoteTitle(Handle plugin, int numParams)
 	return view_as<int>(Plugin_Changed);
 }
 
-// native Action:NativeVotes_RedrawVoteItem(const String:text[]);
+// native Action NativeVotes_RedrawVoteItem(const char[] text);
 public int Native_RedrawVoteItem(Handle plugin, int numParams)
 {
 	if (!g_curItemClient)
@@ -2526,4 +2685,56 @@ public int Native_RedrawVoteItem(Handle plugin, int numParams)
 	
 	GetNativeString(1, g_newMenuItem, TRANSLATION_LENGTH);
 	return view_as<int>(Plugin_Changed);
+}
+
+// Sends a vote progress hint caption to a specific client using game events
+void SendInstructorHint(int client, const char[] caption)
+{
+	if (g_ConVars[progress_hintcaption] == null || !g_ConVars[progress_hintcaption].BoolValue)
+	{
+		return;
+	}
+
+	Event event = CreateEvent("instructor_server_hint_create", true);
+	if (event == null)
+	{
+		return;
+	}
+
+	event.SetString("hint_name", "nativevotes_progress");
+	event.SetString("hint_replace_key", "nativevotes_progress");
+	//event.SetInt("hint_target", client);
+	event.SetInt("hint_activator_userid", GetClientUserId(client));
+	event.SetInt("hint_timeout", 0);
+	char icon[64];
+	g_ConVars[progress_hintcaption_icon].GetString(icon, sizeof(icon));
+	if (icon[0] != '\0')
+	{
+		event.SetString("hint_icon_onscreen", icon);
+		event.SetString("hint_icon_offscreen", icon);
+	}
+	event.SetString("hint_activator_caption", caption);
+	event.SetInt("hint_allow_nodraw_target", 1);
+	event.SetInt("hint_nooffscreen", 1);
+	event.SetInt("hint_forcecaption", 1);
+	event.SetBool("hint_local_player_only", true);
+
+	event.FireToClient(client);
+}
+
+// Ends the vote progress hint for a specific client
+void EndInstructorHint(int client)
+{
+	if (g_ConVars[progress_hintcaption] == null || !g_ConVars[progress_hintcaption].BoolValue)
+	{
+		return;
+	}
+
+	Event event = CreateEvent("instructor_server_hint_stop", true);
+	if (event == null)
+	{
+		return;
+	}
+	event.SetString("hint_name", "nativevotes_progress");
+	event.FireToClient(client);
 }

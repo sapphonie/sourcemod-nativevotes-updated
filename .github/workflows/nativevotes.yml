@@ -4,11 +4,22 @@ name: Nativevotes Autobuild
 on:
   push:
     branches: [ master ]
+    paths-ignore:
+      - '.gitignore'
+      - 'LICENSE'
+      - 'README.md'
+  pull_request:
+    branches: [ master ]
+    paths-ignore:
+      - '.gitignore'
+      - 'LICENSE'
+      - 'README.md'
+  workflow_dispatch:
 
 jobs:
   run:
     name: Run action
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
 
     # skip build on '[ci skip]'
     if: "!contains(github.event.head_commit.message, '[ci skip]')"
@@ -18,24 +29,28 @@ jobs:
       with:
         submodules: true
 
-    - name: Setup SourcePawn 1.11 Compiler
-      uses: rumblefrog/setup-sp@master
-      with:
-        version: "1.11.x"
-
-    - name: Compile plugins 1.11
+    - name: Download dependencies
       shell: bash
       run: |
-        bash .github/nv_compile.sh
-        bash
+        mkdir -p addons/sourcemod/scripting/include/multicolors
+        mkdir -p addons/sourcemod/scripting/include/ripext
+        curl -o addons/sourcemod/scripting/include/multicolors.inc https://raw.githubusercontent.com/Bara/Multi-Colors/master/addons/sourcemod/scripting/include/multicolors.inc
+        curl -o addons/sourcemod/scripting/include/multicolors/colors.inc https://raw.githubusercontent.com/Bara/Multi-Colors/master/addons/sourcemod/scripting/include/multicolors/colors.inc
+        curl -o addons/sourcemod/scripting/include/multicolors/morecolors.inc https://raw.githubusercontent.com/Bara/Multi-Colors/master/addons/sourcemod/scripting/include/multicolors/morecolors.inc
+        curl -o addons/sourcemod/scripting/include/ripext.inc https://raw.githubusercontent.com/ErikMinekus/sm-ripext/main/pawn/scripting/include/ripext.inc
+        curl -o addons/sourcemod/scripting/include/ripext/http.inc https://raw.githubusercontent.com/ErikMinekus/sm-ripext/main/pawn/scripting/include/ripext/http.inc
+        curl -o addons/sourcemod/scripting/include/ripext/json.inc https://raw.githubusercontent.com/ErikMinekus/sm-ripext/main/pawn/scripting/include/ripext/json.inc
+        curl -o addons/sourcemod/scripting/include/sbpp_version.inc https://raw.githubusercontent.com/sbpp/sourcebans-pp/refs/heads/main/game/addons/sourcemod/scripting/include/sbpp_version.inc
+        curl -o addons/sourcemod/scripting/include/sourcebanschecker.inc https://raw.githubusercontent.com/sbpp/sourcebans-pp/refs/heads/main/game/addons/sourcemod/scripting/include/sourcebanschecker.inc
+        curl -o addons/sourcemod/scripting/include/sourcebanspp.inc https://raw.githubusercontent.com/sbpp/sourcebans-pp/refs/heads/main/game/addons/sourcemod/scripting/include/sourcebanspp.inc
+        curl -o addons/sourcemod/scripting/include/sourcecomms.inc https://raw.githubusercontent.com/sbpp/sourcebans-pp/refs/heads/main/game/addons/sourcemod/scripting/include/sourcecomms.inc
 
-
-    - name: Setup SourcePawn 1.12 Compiler
+    - name: Setup SourcePawn 1.13 Compiler
       uses: rumblefrog/setup-sp@master
       with:
-        version: "1.12.x"
+        version: "1.13.x"
 
-    - name: Compile plugins 1.12
+    - name: Compile plugins 1.13
       shell: bash
       run: |
         bash .github/nv_compile.sh
@@ -61,3 +76,4 @@ jobs:
       with:
         tag_name: workflow-build${{ github.run_number }}
         files: build/nativevotes*
+
